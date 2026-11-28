@@ -34,11 +34,13 @@ for arg in "$@"; do [[ "$arg" == -h || "$arg" == --help ]] && { usage; exit 0; }
 [[ "$CONTEXT" =~ ^[1-9][0-9]*$ && "$CONTEXT" -le "$WINDOW" ]] || die "CONTEXT is a token count up to WINDOW ($WINDOW, the export's max_position_embeddings), not $CONTEXT"
 [[ "$PARALLEL" =~ ^[1-9][0-9]*$ && "$PARALLEL" -le 128 ]] || die "PARALLEL is 1 to 128, not $PARALLEL"
 [[ "$MAX_TOKENS" =~ ^[1-9][0-9]*$ ]] || die "MAX_TOKENS is a token count, not $MAX_TOKENS"
+[[ "$KV_CACHE" =~ ^(fp8|bf16)$ ]] || die "KV_CACHE is fp8 or bf16, not $KV_CACHE"
 for v in THINKING DRAFTS; do [[ "${!v}" =~ ^[01]$ ]] || die "$v is 0 or 1, not ${!v}"; done
 DRY=0; [[ "${DRY_RUN:-0}" == 1 ]] && DRY=1
 
 SERVE_ARGS=(--context "$CONTEXT" --parallel "$PARALLEL" --max-tokens "$MAX_TOKENS"
             --temperature "$TEMPERATURE" --top-p "$TOP_P" --top-k "$TOP_K")
+[[ "$KV_CACHE" == fp8 ]] && SERVE_ARGS+=(--kv-cache fp8)
 if [[ "$THINKING" == 1 ]]; then SERVE_ARGS+=(--thinking); else SERVE_ARGS+=(--no-thinking); fi
 [[ "$DRAFTS" == 1 ]] || SERVE_ARGS+=(--no-drafts)
 USER_ARGS=("$@")
@@ -68,8 +70,10 @@ B=$'\033[1m'; M=$'\033[1;35m'; G=$'\033[1;32m'; D=$'\033[2m'; R=$'\033[0m'
 source ./scripts/banner.sh
 echo
 banner
+kv_shown=$(arg_value --kv-cache); kv_shown=${kv_shown:-bf16}
 printf '\n%s  DFM-Mimir v1.8 on TensorFold v%s (%s) + %s patches%s\n' "$M" "$TF_RELEASE_VERSION" "${TF_REF:0:7}" "$(compgen -G 'patches/*.patch' | wc -l)" "$R"
-printf '%s  %s · %s · %s at once · %s-token window · drafts %s · port %s%s\n\n' "$D" "$MODEL_ID" "$FORMAT" \
+printf '%s  %s · %s (head %s) · kv %s · %s at once · %s-token window · drafts %s · port %s%s\n\n' "$D" "$MODEL_ID" "$FORMAT" \
+  "$( [[ "$FORMAT" == nvfp4 ]] && echo "$HEAD_FORMAT" || echo bf16 )" "$kv_shown" \
   "$(arg_value --parallel)" "$(arg_value --context)" "$( [[ "$DRAFTS" == 1 ]] && echo copies || echo off)" "$PORT" "$R"
 STEPS=5
 step() { printf '%s[%s/%s]%s %s%s%s\n' "$M" "$1" "$STEPS" "$R" "$B" "$2" "$R"; }
@@ -229,7 +233,7 @@ cat <<EOF
     API      http://${IP:-<spark-address>}:$PORT/v1   (model: $SERVED)
     Loaded   in ${LOADED_S}s · ${avail_gb} GiB was free
     Model    $MODEL_ID @ ${MODEL_REVISION:0:8} ($QUANT_LABEL)
-    Window   $(arg_value --context) tokens · $(arg_value --parallel) at once · drafts $( [[ "$DRAFTS" == 1 ]] && echo copies || echo off)
+    Window   $(arg_value --context) tokens · kv $kv_shown · $(arg_value --parallel) at once · drafts $( [[ "$DRAFTS" == 1 ]] && echo copies || echo off)
     Logs     docker logs -f $CONTAINER_NAME
     Restart  ./start.sh restart
     Stop     ./stop.sh

@@ -140,6 +140,15 @@ def quantize_nvfp4(w: torch.Tensor, device: str = "cpu", rows: int = 4096) -> tu
     return packed, scales, g.reshape(()).cpu().to(torch.float32)
 
 
+def quantize_fp8_tensor(w: torch.Tensor, device: str = "cpu") -> tuple[torch.Tensor, torch.Tensor]:
+    """Per-tensor FP8 E4M3 weights of w [n, k]: codes F8_E4M3 [n, k], fp32 scale []."""
+    amax = w.abs().amax().to(device=device, dtype=torch.float32)
+    scale = (amax / E4M3_MAX).clamp_min(torch.finfo(torch.float32).tiny)
+    x = w.to(device=device, dtype=torch.float32)
+    codes = (x / scale).clamp(-E4M3_MAX, E4M3_MAX).to(torch.float8_e4m3fn)
+    return codes.cpu(), scale.reshape(()).cpu().to(torch.float32)
+
+
 def dequantize_nvfp4(packed: torch.Tensor, scale: torch.Tensor, g: torch.Tensor) -> torch.Tensor:
     """TensorFold's reference decode (tools/zig/ricursive_reference.py's nvfp4), in float64."""
     table = torch.cat((E2M1, -E2M1)).to(torch.float64)
@@ -179,8 +188,9 @@ def export(src: Path, out: Path, head: str, fmt: str, window: int, device: str) 
                 mm = memoryview(mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ))
                 for name, meta in header.items():
                     t = read_tensor(mm, base, meta)
-                    quant = fmt == "nvfp4" and (PROJ.match(name) or (name == "lm_head.weight" and head == "nvfp4"))
-                    if quant:
+                    quant_fp4 = fmt == "nvfp4" and (PROJ.match(name) or (name == "lm_head.weight" and head == "nvfp4"))
+                    quant_fp8 = fmt == "nvfp4" and name == "lm_head.weight" and head == "fp8"
+                    if quant_fp4:
                         if t.dtype != torch.bfloat16 or t.dim() != 2:
                             sys.exit(f"{name}: {t.dtype} {list(t.shape)}, expected a bf16 matrix")
                         packed, scale, g = quantize_nvfp4(t, device)
@@ -194,6 +204,13 @@ def export(src: Path, out: Path, head: str, fmt: str, window: int, device: str) 
                             rel = ((d - ref).norm() / ref.norm().clamp_min(1e-30)).item()
                             err_max = max(err_max, rel)
                         seen += 1
+                    elif quant_fp8:
+                        if t.dtype != torch.bfloat16 or t.dim() != 2:
+                            sys.exit(f"{name}: {t.dtype} {list(t.shape)}, expected a bf16 matrix")
+                        codes, scale = quantize_fp8_tensor(t, device)
+                        stem = name[: -len(".weight")]
+                        tensors[stem + ".weight"] = codes
+                        tensors[stem + ".weight_scale"] = scale
                     elif PROJ.match(name) or name in KEEP:
                         tensors[name] = t.clone()
                     else:
@@ -287,6 +304,11 @@ def self_test() -> None:
     ref = w.to(torch.float64)
     rel = ((dequantize_nvfp4(p, s, g) - ref).norm() / ref.norm()).item()
     assert 0.05 < rel < 0.14, rel
+    # per-tensor FP8 E4M3 round trip: Gaussian relative error ~0.025-0.04
+    fp8_c, fp8_s = quantize_fp8_tensor(w)
+    assert fp8_c.shape == w.shape and fp8_c.dtype == torch.float8_e4m3fn and fp8_s.dim() == 0
+    fp8_rel = ((fp8_c.to(torch.float64) * fp8_s.to(torch.float64) - ref).norm() / ref.norm()).item()
+    assert 0.01 < fp8_rel < 0.06, fp8_rel
     # the safetensors writer reads back
     with tempfile.TemporaryDirectory() as d:
         path = Path(d) / "t.safetensors"
@@ -307,7 +329,7 @@ def main() -> None:
     ap.add_argument("--src", type=Path)
     ap.add_argument("--out", type=Path)
     ap.add_argument("--format", choices=("nvfp4", "bf16"), default="nvfp4")
-    ap.add_argument("--head", choices=("bf16", "nvfp4"), default="bf16")
+    ap.add_argument("--head", choices=("bf16", "fp8", "nvfp4"), default="fp8")
     ap.add_argument("--window", type=int, default=8192)
     ap.add_argument("--device", default="cpu")
     ap.add_argument("--self-test", action="store_true")

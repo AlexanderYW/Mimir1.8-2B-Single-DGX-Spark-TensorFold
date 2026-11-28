@@ -25,7 +25,7 @@ for arg in "$@"; do
   esac
 done
 [[ "$FORMAT" =~ ^(nvfp4|bf16)$ ]] || die "FORMAT is nvfp4 or bf16, not $FORMAT"
-[[ "$HEAD_FORMAT" =~ ^(bf16|nvfp4)$ ]] || die "HEAD_FORMAT is bf16 or nvfp4, not $HEAD_FORMAT"
+[[ "$HEAD_FORMAT" =~ ^(bf16|fp8|nvfp4)$ ]] || die "HEAD_FORMAT is bf16, fp8 or nvfp4, not $HEAD_FORMAT"
 [[ "$WINDOW" =~ ^[1-9][0-9]*$ && "$WINDOW" -le 8192 ]] || die "WINDOW is a token count up to 8192 (the PrefixLM prompt chunk), not $WINDOW"
 [[ "$EXPORT_DEVICE" =~ ^(cpu|cuda)$ ]] || die "EXPORT_DEVICE is cpu or cuda, not $EXPORT_DEVICE"
 
@@ -110,8 +110,8 @@ RUN git init -q /tensorfold && cd /tensorfold && git remote add origin "${TF_REP
 COPY patches /opt/tf-patches
 RUN cd /tensorfold && \
     for p in /opt/tf-patches/*.patch; do [ -e "$p" ] || continue; echo "applying $p"; git apply --check "$p" && git apply "$p" || exit 1; done
-# fatbins + native only: the default install also builds the test binaries
-RUN cd /tensorfold && /opt/zig/zig build -Dnvcc=/usr/local/cuda/bin/nvcc -Doptimize=fast --prefix /opt/tensorfold \
+# fatbins + native only: the default install also builds the test binaries; -Dnative-fp-decode enables Blackwell e2m1x2/e4m3x2
+RUN cd /tensorfold && /opt/zig/zig build -Dnvcc=/usr/local/cuda/bin/nvcc -Dnative-fp-decode=true -Doptimize=fast --prefix /opt/tensorfold \
       -j"$(nproc)" fatbins native && \
     test -x /opt/tensorfold/native/bin/tensorfold-native
 RUN mkdir -p /opt/tensorfold/share/doc/tensorfold && cd /tensorfold && \
@@ -233,8 +233,11 @@ if fmt == "nvfp4":
         if h.get(s, {}).get("dtype") != "F8_E4M3" or h.get(g, {}).get("dtype") != "F32":
             sys.exit(n + ": no E4M3 block scales or F32 global scale")
 hd = h["lm_head.weight"]["dtype"]
-if hd != ("U8" if fmt == "nvfp4" and head == "nvfp4" else "BF16"):
+want_hd = "U8" if fmt == "nvfp4" and head == "nvfp4" else ("F8_E4M3" if fmt == "nvfp4" and head == "fp8" else "BF16")
+if hd != want_hd:
     sys.exit("lm_head is %s, HEAD_FORMAT=%s" % (hd, head))
+if want_hd == "F8_E4M3" and h.get("lm_head.weight_scale", {}).get("dtype") != "F32":
+    sys.exit("lm_head FP8 export is missing F32 lm_head.weight_scale")
 e = json.load(open(os.path.join(d, "export.json")))
 print("%s, %d projections %s, head %s, window %d, %.2f GiB; spot-check relative error %.4f" % (fmt, len(proj), want, hd,
       window, os.path.getsize(os.path.join(d, "model.safetensors")) / 2**30, e.get("spot_check_max_relative_error", 0)))'
