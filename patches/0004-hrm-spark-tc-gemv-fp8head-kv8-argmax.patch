@@ -1,0 +1,1632 @@
+diff --git a/zig/build/cuda_kernels.zig b/zig/build/cuda_kernels.zig
+index c586448..0c27f88 100644
+--- a/zig/build/cuda_kernels.zig
++++ b/zig/build/cuda_kernels.zig
+@@ -126,7 +126,7 @@ pub const kernels = [_]Kernel{
+     .{ .name = "lfm2", .flags = glue }, // ours: LFM2's short convolution, QK norm and rotary, gates and label rows
+     .{ .name = "lfm2_moe", .flags = glue }, // ours: LFM2.5-24B-A2B's router, Liquid's 3-tap conv and commit (liquid_conv.cuh)
+     .{ .name = "dots_mocr", .flags = glue }, // ours: dots.mocr's text q|k|v RoPE, vision 2-D rotary and patch bias
+-    .{ .name = "hrm_text", .flags = glue }, // ours: HRM-Text's scaled embedding, stack states, gate|q|k|v RoPE, output gate
++    .{ .name = "hrm_text", .flags = glue, .native_fp = true }, // ours: HRM-Text's scaled embedding, stack states, gate|q|k|v RoPE, output gate, NVFP4 GEMV, FP8 KV
+     .{ .name = "lfm3", .flags = glue }, // ours: LFM3's 7-tap Liquid conv and commit (liquid_conv.cuh)
+     .{ .name = "vit", .flags = glue }, // ours: vision towers' LayerNorm, Linear epilogues, activations, unshuffle
+     .{ .name = "moss_image", .flags = glue }, // ours: MOSS-Image's modulated norm, q/k rotary, situ, gated add
+diff --git a/zig/kernels/cuda/hrm_text.cu b/zig/kernels/cuda/hrm_text.cu
+index 83ea8ba..6387b2b 100644
+--- a/zig/kernels/cuda/hrm_text.cu
++++ b/zig/kernels/cuda/hrm_text.cu
+@@ -1,31 +1,65 @@
+-// HRM-Text's CUDA glue (DFM-Mimir v1.8) beside the dense engine's launches, at Transformers' BF16 rounding points:
++// HRM-Text's CUDA kernels (DFM-Mimir v1.8) beside the dense engine's launches, at Transformers' BF16 rounding points:
+ // scaled embedding rows, weightless RMS norms and fused stack-turn norms with PDL launch_dependents, vectorized SwiGLU,
+-// fused gate|q|k|v RoPE + paged KV write, and MHA (G = 1, HD = 128) decode attention + fused output gate.
++// fused gate|q|k|v RoPE + paged BF16/FP8 KV write, single-kernel sub-chunked MHA (G = 1, HD = 128) BF16/FP8 decode
++// attention + fused output gate, and dedicated W4A16 NVFP4 decode GEMV + fused gate_up SwiGLU.
+ 
+ #include <cuda_bf16.h>
++#include <cuda_fp8.h>
+ #include <math.h>
+ #include <stdint.h>
+ 
++#include "common/fp_pairs.cuh"
+ #include "common/glue_math.cuh"
++#include "common/qmm_frag.cuh"
++#include "kv_fp8.cuh"
+ #include "norms_tail.cuh"
+ #include "paged_attn.cuh"
+ 
+ namespace tf_hrm {
+ constexpr int HD = 128, HALF = HD / 2;
+ constexpr int KW = HD / 2 + 4;  // 68 words: 16-byte aligned rows, avoids shared-memory bank conflicts
++constexpr int KW8 = HD / 4 + 4; // 36 words (144 bytes): 16-byte aligned FP8 key rows, avoids bank conflicts
++constexpr int SUB_CH = 256;     // 2 sub-chunks per 512-row page for single-kernel MHA decode attention
+ 
+ __device__ __forceinline__ float bf(__nv_bfloat16 v) { return __bfloat162float(v); }
+ __device__ __forceinline__ float bfr(float v) { return __bfloat162float(__float2bfloat16_rn(v)); }
++__device__ __forceinline__ float bf_lo(uint32_t w) { return __uint_as_float(w << 16); }
++__device__ __forceinline__ float bf_hi(uint32_t w) { return __uint_as_float(w & 0xFFFF0000u); }
+ 
+ __device__ __forceinline__ void grid_launch() {
+ #if __CUDA_ARCH__ >= 900
+     asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
+ #endif
+ }
++
++__device__ __forceinline__ void grid_wait() {
++#if __CUDA_ARCH__ >= 900
++    asm volatile("griddepcontrol.wait;\n" ::: "memory");
++#endif
++}
++
++__device__ __forceinline__ uint32_t fp8x2_bf16(uint32_t h) {
++#if TF_FP_NATIVE
++    return tf_common::e4m3x2(h);
++#else
++    return tf_common::fp8pair(h);
++#endif
++}
++
++__device__ __forceinline__ void fp4_pairs(uint32_t word, int q, uint32_t& b0, uint32_t& b1) {
++#if TF_FP_NATIVE
++    tf_common::e2m1_pairs(word, q, b0, b1);
++#else
++    b0 = tf_common::fp4pair(word, q * 8);
++    b1 = tf_common::fp4pair(word, q * 8 + 4);
++#endif
++}
+ }  // namespace tf_hrm
+ 
+ using tf_hrm::bf;
+ using tf_hrm::bfr;
++using tf_hrm::bf_hi;
++using tf_hrm::bf_lo;
+ 
+ // Grid (rows, ceil(D / 256)), 256 threads: H [rows][D] = bf16(E[ids[row]] * scale), inputs_embeds * embedding_scale
+ // (a bf16 tensor times a Python float: fp32 opmath, one rounding).
+@@ -257,8 +291,7 @@ extern "C" __global__ void __launch_bounds__(256)
+ }
+ 
+ // Grid (group_rows, 3 * NH), 64 threads: from GQKV [rows][gate NH | q NH | k NH | v NH] x 128, rotates q into
+-// Q [rows][NH x 128], rotates k and copies v directly into each segment's paged KC/VC (gate stays in place in GQKV).
+-// Exact HF bf16 rounding order: cos/sin cast to bf16, q * cos and rotate_half(q) * sin each rounded to bf16, then summed.
++// Q [rows][NH x 128], rotates k and copies v directly into each segment's paged BF16 KC/VC (gate stays in place in GQKV).
+ extern "C" __global__ void __launch_bounds__(64)
+     tf_hrm_gqkv_rope_kv(const AttnSegs sg, const __nv_bfloat16* __restrict__ GQKV, const float* __restrict__ INV,
+                         const int* __restrict__ POS, __nv_bfloat16* __restrict__ Q, int row_off, int NH) {
+@@ -292,6 +325,62 @@ extern "C" __global__ void __launch_bounds__(64)
+     sg.KC[seg][at + j + HALF] = __float2bfloat16_rn(__fadd_rn(bfr(__fmul_rn(b, c)), bfr(__fmul_rn(a, s))));
+ }
+ 
++// Grid (group_rows, 3 * NH), 128 threads: FP8 KV version of tf_hrm_gqkv_rope_kv.
++// Rotates Q into Q, rotates K and copies V to optional contiguous BF16 scratch (K_BF16/V_BF16 for prefill),
++// and quantizes+writes E4M3 K/V + per-head-row FP32 scales directly into each segment's paged FP8 arena (sg.PS in bytes).
++extern "C" __global__ void __launch_bounds__(128)
++    tf_hrm_gqkv_rope_kv8(const AttnSegs sg, const __nv_bfloat16* __restrict__ GQKV, const float* __restrict__ INV,
++                         const int* __restrict__ POS, __nv_bfloat16* __restrict__ Q,
++                         __nv_bfloat16* __restrict__ K_BF16, __nv_bfloat16* __restrict__ V_BF16, int row_off, int NH) {
++    using tf_hrm::HALF;
++    using tf_hrm::HD;
++    __shared__ float red[4];
++    const int rq = blockIdx.x, part = blockIdx.y / NH, h = blockIdx.y % NH, d = threadIdx.x;
++    const int row = row_off + rq;
++    const __nv_bfloat16* in = GQKV + ((int64_t)row * 4 * NH + (part + 1) * NH + h) * HD;
++    if (part == 0) {
++        const int j = d & (HALF - 1);
++        const float a = bf(in[j]), b = bf(in[j + HALF]);
++        const float angle = __fmul_rn(static_cast<float>(POS[row]), INV[j]);
++        const float c = bfr(cosf(angle)), s = bfr(sinf(angle));
++        const float res = d < HALF ? __fadd_rn(bfr(__fmul_rn(a, c)), bfr(__fmul_rn(-b, s)))
++                                   : __fadd_rn(bfr(__fmul_rn(b, c)), bfr(__fmul_rn(a, s)));
++        Q[((int64_t)row * NH + h) * HD + d] = __float2bfloat16_rn(res);
++        return;
++    }
++    __nv_bfloat16 val_bf;
++    if (part == 2) {
++        val_bf = in[d];
++        if (V_BF16 != nullptr) V_BF16[((int64_t)row * NH + h) * HD + d] = val_bf;
++    } else {
++        const int j = d & (HALF - 1);
++        const float a = bf(in[j]), b = bf(in[j + HALF]);
++        const float angle = __fmul_rn(static_cast<float>(POS[row]), INV[j]);
++        const float c = bfr(cosf(angle)), s = bfr(sinf(angle));
++        const float res = d < HALF ? __fadd_rn(bfr(__fmul_rn(a, c)), bfr(__fmul_rn(-b, s)))
++                                   : __fadd_rn(bfr(__fmul_rn(b, c)), bfr(__fmul_rn(a, s)));
++        val_bf = __float2bfloat16_rn(res);
++        if (K_BF16 != nullptr) K_BF16[((int64_t)row * NH + h) * HD + d] = val_bf;
++    }
++    const int seg = seg_of(sg, rq);
++    const int64_t pos = static_cast<int64_t>(sg.META[seg][0]) + (rq - sg.ROW0[seg]);
++    const int page = static_cast<int>(pos / PAGE);
++    const int row_p = static_cast<int>(pos % PAGE);
++    const int64_t pg_bytes = static_cast<int64_t>(sg.PT[seg][page]) * sg.PS;
++    const int64_t kvd = static_cast<int64_t>(NH) * HD;
++    unsigned char* kc_pg = reinterpret_cast<unsigned char*>(sg.KC[seg]) + pg_bytes;
++    unsigned char* vc_pg = reinterpret_cast<unsigned char*>(sg.VC[seg]) + pg_bytes;
++    float* ks_pg = reinterpret_cast<float*>(kc_pg + 2LL * PAGE * kvd);
++    float* vs_pg = ks_pg + static_cast<int64_t>(PAGE) * NH;
++    const int64_t code_off = (static_cast<int64_t>(row_p) * NH + h) * HD;
++    const int64_t scale_off = static_cast<int64_t>(row_p) * NH + h;
++    if (part == 1) {
++        tf_kv_fp8::quant_row<HD>(bf(val_bf), d, kc_pg + code_off, ks_pg + scale_off, red);
++    } else {
++        tf_kv_fp8::quant_row<HD>(bf(val_bf), d, vc_pg + code_off, vs_pg + scale_off, red);
++    }
++}
++
+ // Grid (rows, ceil(D / 256)), 256 threads: Y = bf16(bf16(sigmoid(GQKV[row, 0..D])) * Y) in place (prompt path).
+ extern "C" __global__ void __launch_bounds__(256)
+     tf_hrm_gate_strided(const __nv_bfloat16* __restrict__ GQKV, __nv_bfloat16* __restrict__ Y, int D) {
+@@ -305,41 +394,56 @@ extern "C" __global__ void __launch_bounds__(256)
+     Y[at] = __float2bfloat16_rn(__fmul_rn(sg, bf(Y[at])));
+ }
+ 
+-// MHA (G = 1, HD = 128) decode attention chunk kernel: bit-identical to tf_nemo_attn_chunk_segs at G = 1,
+-// using 128 threads/block (no wasted GMAX=16 dummy heads), 16-byte coalesced K/V loads, and 1 thread/dim PV.
++// Single-kernel sub-chunked MHA (G = 1, HD = 128) decode attention over BF16 paged KV + fused sigmoid output gate.
++// Uses CH = 256 (2 sub-chunks per 512-row page): single-pass fast path (no PO/PM/PL traffic) for limit <= 256,
++// and self-resetting atomic merge for limit > 256 (eliminating 128 separate merge launches/token).
+ extern "C" __global__ void __launch_bounds__(128)
+-    tf_hrm_attn_chunk_mha(const AttnSegs sg, const __nv_bfloat16* __restrict__ Q, float* __restrict__ PO,
+-                          float* __restrict__ PM, float* __restrict__ PL, int H, int CH, int NCH, float scale) {
++    tf_hrm_attn_mha_bf16(const AttnSegs sg, const __nv_bfloat16* __restrict__ Q, float* __restrict__ PO,
++                         float* __restrict__ PM, float* __restrict__ PL, unsigned int* __restrict__ DONE,
++                         const __nv_bfloat16* __restrict__ GQKV, __nv_bfloat16* __restrict__ OUT, int row_off, int H,
++                         int NCH, float scale) {
+     using tf_glue::tf_exp;
+     using tf_hrm::HD;
+     using tf_hrm::KW;
++    using tf_hrm::SUB_CH;
+     __shared__ __align__(16) float qs[HD];
+     __shared__ __align__(16) uint32_t kw[TILE][KW];
+     __shared__ __align__(16) uint32_t vw[TILE][HD / 2];
+     __shared__ float ps[TILE];
+     __shared__ float sm_alpha;
++    __shared__ float sm_den;
++    __shared__ unsigned int sm_ticket;
+ 
++    tf_hrm::grid_launch();
+     const int rq = blockIdx.x, k = seg_of(sg, rq), r = rq - sg.ROW0[k], head = blockIdx.y, t = threadIdx.x;
+-    const __nv_bfloat16* __restrict__ KC = sg.KC[k];
+-    const __nv_bfloat16* __restrict__ VC = sg.VC[k];
+     const int limit = sg.META[k][0] + r + 1;
+-    if (static_cast<int>(blockIdx.z) * CH >= limit) return;
++    const int nch = (limit + SUB_CH - 1) / SUB_CH;
++    if (static_cast<int>(blockIdx.z) >= nch) return;
+ 
++    const __nv_bfloat16* __restrict__ KC = sg.KC[k];
++    const __nv_bfloat16* __restrict__ VC = sg.VC[k];
+     qs[t] = bf(Q[(static_cast<int64_t>(rq) * H + head) * HD + t]);
+     const int vw_col = t >> 1;
+     const bool vw_hi = (t & 1) != 0;
+     const uint4 zero4 = make_uint4(0u, 0u, 0u, 0u);
++    const int active_blocks = nch < static_cast<int>(gridDim.z) ? nch : static_cast<int>(gridDim.z);
+ 
+-    for (int c = blockIdx.z; c * CH < limit; c += gridDim.z) {
++    float last_o = 0.0f;
++    for (int c = blockIdx.z; c < nch; c += gridDim.z) {
+         float m = -INFINITY, den = 0.0f, o = 0.0f;
+-        const int64_t cb = chunk_at(sg.PT[k], sg.PS, c, H * HD) - static_cast<int64_t>(c) * CH * H * HD;
+-        for (int key0 = c * CH; key0 < (c + 1) * CH && key0 < limit; key0 += TILE) {
++        const int page = c >> 1;
++        const int key_start = c * SUB_CH;
++        const int key_end = key_start + SUB_CH < limit ? key_start + SUB_CH : limit;
++        const int64_t pg_off = chunk_at(sg.PT[k], sg.PS, page, H * HD);
++        const int page_base_key = page * PAGE;
++        for (int key0 = key_start; key0 < key_end; key0 += TILE) {
+             __syncthreads();
+ #pragma unroll
+             for (int u = 0; u < 8; ++u) {
+                 const int i = t + u * 128, j = i >> 4, w4 = i & 15;
+-                const int64_t at = cb + (static_cast<int64_t>(key0 + j) * H + head) * HD;
+-                const bool in = key0 + j < limit;
++                const int key = key0 + j;
++                const bool in = key < key_end;
++                const int64_t at = pg_off + (static_cast<int64_t>(key - page_base_key) * H + head) * HD;
+                 reinterpret_cast<uint4*>(&kw[j][0])[w4] = in ? reinterpret_cast<const uint4*>(KC + at)[w4] : zero4;
+                 reinterpret_cast<uint4*>(&vw[j][0])[w4] = in ? reinterpret_cast<const uint4*>(VC + at)[w4] : zero4;
+             }
+@@ -355,7 +459,7 @@ extern "C" __global__ void __launch_bounds__(128)
+                     acc = __fmaf_rn(q.z, lo(kk.y), acc);
+                     acc = __fmaf_rn(q.w, hi(kk.y), acc);
+                 }
+-                ps[t] = key0 + t < limit ? __fmul_rn(acc, scale) : -INFINITY;
++                ps[t] = key0 + t < key_end ? __fmul_rn(acc, scale) : -INFINITY;
+             }
+             __syncthreads();
+             if (t < 32) {
+@@ -370,7 +474,7 @@ extern "C" __global__ void __launch_bounds__(128)
+                 float local = 0.0f;
+ #pragma unroll
+                 for (int u = 0; u < 4; ++u) {
+-                    const float p = active && key0 + jj + 16 * u < limit ? tf_exp(__fsub_rn(sc[u], next)) : 0.0f;
++                    const float p = active && key0 + jj + 16 * u < key_end ? tf_exp(__fsub_rn(sc[u], next)) : 0.0f;
+                     if (t < 16) ps[jj + 16 * u] = p;
+                     local = __fadd_rn(local, p);
+                 }
+@@ -388,42 +492,510 @@ extern "C" __global__ void __launch_bounds__(128)
+             }
+             o = __fmaf_rn(o, alpha, pv);
+         }
+-        const int64_t base = (static_cast<int64_t>(rq) * NCH + c) * H + head;
+-        PO[base * HD + t] = o;
+-        if (t == 0) {
+-            PM[base] = m;
+-            PL[base] = den;
++        if (nch == 1) {
++            if (t == 0) sm_den = den;
++            last_o = o;
++        } else {
++            const int64_t base = (static_cast<int64_t>(rq) * NCH + c) * H + head;
++            PO[base * HD + t] = o;
++            if (t == 0) {
++                PM[base] = m;
++                PL[base] = den;
++            }
+         }
+     }
++    float final_o = last_o, final_den = 0.0f;
++    if (nch == 1) {
++        __syncthreads();
++        final_den = sm_den;
++    } else {
++        __threadfence();
++        __syncthreads();
++        const int done_idx = (row_off + rq) * H + head;
++        if (t == 0) sm_ticket = atomicAdd(&DONE[done_idx], 1u);
++        __syncthreads();
++        if (sm_ticket != static_cast<unsigned int>(active_blocks - 1)) return;
++        __threadfence();
++        float m = -INFINITY, den = 0.0f, o = 0.0f;
++        for (int c = 0; c < nch; ++c) {
++            const int64_t base = (static_cast<int64_t>(rq) * NCH + c) * H + head;
++            const float cm = __ldcg(&PM[base]), cl = __ldcg(&PL[base]);
++            const bool active = cl > 0.0f;
++            const float next = active ? fmaxf(m, cm) : m;
++            const float a = active ? (m == -INFINITY ? 0.0f : tf_exp(__fsub_rn(m, next))) : 1.0f;
++            const float b = active ? tf_exp(__fsub_rn(cm, next)) : 0.0f;
++            o = __fmaf_rn(o, a, __fmul_rn(__ldcg(&PO[base * HD + t]), b));
++            den = __fmaf_rn(den, a, __fmul_rn(cl, b));
++            m = next;
++        }
++        if (t == 0) DONE[done_idx] = 0u;
++        final_o = o;
++        final_den = den;
++    }
++    const float y_bf = bfr(__fdiv_rn(final_o, final_den));
++    const int64_t row = static_cast<int64_t>(row_off) + rq;
++    const int64_t D = static_cast<int64_t>(H) * HD;
++    const float g = bf(GQKV[row * 4 * D + head * HD + t]);
++    const float sg_val = bfr(__frcp_rn(__fadd_rn(1.0f, expf(-g))));
++    OUT[row * D + head * HD + t] = __float2bfloat16_rn(__fmul_rn(sg_val, y_bf));
+ }
+ 
+-// MHA (G = 1, HD = 128) chunk merge fused with HRM-Text sigmoid output gate (reads gate directly from GQKV):
+-// bit-identical to tf_nemo_attn_merge_segs + tf_hrm_gate, skipping unused XS sums and one full round-trip.
++// Single-kernel sub-chunked MHA (G = 1, HD = 128) decode attention over FP8 paged KV + fused sigmoid output gate.
++// Halves KV cache bandwidth (E4M3 codes + per-head-row FP32 scales, sg.PS in bytes) with the same single-pass /
++// self-resetting atomic merge schedule as tf_hrm_attn_mha_bf16.
+ extern "C" __global__ void __launch_bounds__(128)
+-    tf_hrm_attn_merge_gate(const AttnSegs sg, const float* __restrict__ PO, const float* __restrict__ PM,
+-                           const float* __restrict__ PL, const __nv_bfloat16* __restrict__ GQKV,
+-                           __nv_bfloat16* __restrict__ OUT, int row_off, int H, int CH, int NCH) {
++    tf_hrm_attn_mha_fp8(const AttnSegs sg, const __nv_bfloat16* __restrict__ Q, float* __restrict__ PO,
++                        float* __restrict__ PM, float* __restrict__ PL, unsigned int* __restrict__ DONE,
++                        const __nv_bfloat16* __restrict__ GQKV, __nv_bfloat16* __restrict__ OUT, int row_off, int H,
++                        int NCH, float scale) {
+     using tf_glue::tf_exp;
+     using tf_hrm::HD;
++    using tf_hrm::KW8;
++    using tf_hrm::SUB_CH;
++    __shared__ __align__(16) float qs[HD];
++    __shared__ __align__(16) uint32_t kw8[TILE][KW8];
++    __shared__ __align__(16) uint32_t vw8[TILE][HD / 4];
++    __shared__ float ks_sm[TILE];
++    __shared__ float vs_sm[TILE];
++    __shared__ float ps[TILE];
++    __shared__ float sm_alpha;
++    __shared__ float sm_den;
++    __shared__ unsigned int sm_ticket;
++
+     tf_hrm::grid_launch();
+-    const int rq = blockIdx.x, k = seg_of(sg, rq), r = rq - sg.ROW0[k], head = blockIdx.y, d = threadIdx.x;
+-    const int limit = sg.META[k][0] + r + 1, nch = (limit + CH - 1) / CH;
+-    float m = -INFINITY, den = 0.0f, o = 0.0f;
+-    for (int c = 0; c < nch; ++c) {
+-        const int64_t base = (static_cast<int64_t>(rq) * NCH + c) * H + head;
+-        const float cm = PM[base], cl = PL[base];
+-        const bool active = cl > 0.0f;
+-        const float next = active ? fmaxf(m, cm) : m;
+-        const float a = active ? (m == -INFINITY ? 0.0f : tf_exp(__fsub_rn(m, next))) : 1.0f;
+-        const float b = active ? tf_exp(__fsub_rn(cm, next)) : 0.0f;
+-        o = __fmaf_rn(o, a, __fmul_rn(PO[base * HD + d], b));
+-        den = __fmaf_rn(den, a, __fmul_rn(cl, b));
+-        m = next;
+-    }
+-    const float y_bf = bfr(__fdiv_rn(o, den));
++    const int rq = blockIdx.x, k = seg_of(sg, rq), r = rq - sg.ROW0[k], head = blockIdx.y, t = threadIdx.x;
++    const int limit = sg.META[k][0] + r + 1;
++    const int nch = (limit + SUB_CH - 1) / SUB_CH;
++    if (static_cast<int>(blockIdx.z) >= nch) return;
++
++    const unsigned char* __restrict__ KC = reinterpret_cast<const unsigned char*>(sg.KC[k]);
++    const unsigned char* __restrict__ VC = reinterpret_cast<const unsigned char*>(sg.VC[k]);
++    qs[t] = bf(Q[(static_cast<int64_t>(rq) * H + head) * HD + t]);
++    const uint4 zero4 = make_uint4(0u, 0u, 0u, 0u);
++    const int active_blocks = nch < static_cast<int>(gridDim.z) ? nch : static_cast<int>(gridDim.z);
++    const int64_t kvd = static_cast<int64_t>(H) * HD;
++
++    float last_o = 0.0f;
++    for (int c = blockIdx.z; c < nch; c += gridDim.z) {
++        float m = -INFINITY, den = 0.0f, o = 0.0f;
++        const int page = c >> 1;
++        const int key_start = c * SUB_CH;
++        const int key_end = key_start + SUB_CH < limit ? key_start + SUB_CH : limit;
++        const int64_t pg_bytes = static_cast<int64_t>(sg.PT[k][page]) * sg.PS;
++        const unsigned char* kc_pg = KC + pg_bytes;
++        const unsigned char* vc_pg = VC + pg_bytes;
++        const float* ks_pg = reinterpret_cast<const float*>(kc_pg + 2LL * PAGE * kvd);
++        const float* vs_pg = ks_pg + static_cast<int64_t>(PAGE) * H;
++        const int page_base_key = page * PAGE;
++        for (int key0 = key_start; key0 < key_end; key0 += TILE) {
++            __syncthreads();
++#pragma unroll
++            for (int u = 0; u < 4; ++u) {
++                const int i = t + u * 128, j = i >> 3, w4 = i & 7;
++                const int key = key0 + j;
++                const bool in = key < key_end;
++                const int64_t off = (static_cast<int64_t>(key - page_base_key) * H + head) * HD;
++                reinterpret_cast<uint4*>(&kw8[j][0])[w4] = in ? reinterpret_cast<const uint4*>(kc_pg + off)[w4] : zero4;
++                reinterpret_cast<uint4*>(&vw8[j][0])[w4] = in ? reinterpret_cast<const uint4*>(vc_pg + off)[w4] : zero4;
++            }
++            if (t < TILE) {
++                const int key = key0 + t;
++                const bool in = key < key_end;
++                const int64_t soff = static_cast<int64_t>(key - page_base_key) * H + head;
++                ks_sm[t] = in ? ks_pg[soff] : 0.0f;
++                vs_sm[t] = in ? vs_pg[soff] : 0.0f;
++            }
++            __syncthreads();
++            if (t < TILE) {
++                float acc = 0.0f;
++#pragma unroll 4
++                for (int w = 0; w < HD / 4; ++w) {
++                    const uint32_t k4 = kw8[t][w];
++                    const uint32_t b0 = tf_hrm::fp8x2_bf16(k4 & 0xFFFFu);
++                    const uint32_t b1 = tf_hrm::fp8x2_bf16(k4 >> 16);
++                    const float4 q = *reinterpret_cast<const float4*>(&qs[4 * w]);
++                    acc = __fmaf_rn(q.x, bf_lo(b0), acc);
++                    acc = __fmaf_rn(q.y, bf_hi(b0), acc);
++                    acc = __fmaf_rn(q.z, bf_lo(b1), acc);
++                    acc = __fmaf_rn(q.w, bf_hi(b1), acc);
++                }
++                ps[t] = key0 + t < key_end ? __fmul_rn(__fmul_rn(acc, ks_sm[t]), scale) : -INFINITY;
++            }
++            __syncthreads();
++            if (t < 32) {
++                const int jj = t & 15;
++                float sc[4];
++#pragma unroll
++                for (int u = 0; u < 4; ++u) sc[u] = ps[jj + 16 * u];
++                const float tile_m = half_max(fmaxf(fmaxf(sc[0], sc[1]), fmaxf(sc[2], sc[3])));
++                const bool active = tile_m != -INFINITY;
++                const float next = active ? fmaxf(m, tile_m) : m;
++                const float alpha = active ? (m == -INFINITY ? 0.0f : tf_exp(__fsub_rn(m, next))) : 1.0f;
++                float local = 0.0f;
++#pragma unroll
++                for (int u = 0; u < 4; ++u) {
++                    const int idx = jj + 16 * u;
++                    const float p = active && key0 + idx < key_end ? tf_exp(__fsub_rn(sc[u], next)) : 0.0f;
++                    if (t < 16) ps[idx] = __fmul_rn(p, vs_sm[idx]);
++                    local = __fadd_rn(local, p);
++                }
++                den = __fmaf_rn(den, alpha, half_sum(local));
++                m = next;
++                if (t == 0) sm_alpha = alpha;
++            }
++            __syncthreads();
++            const float alpha = sm_alpha;
++            float pv = 0.0f;
++            const int v_word = t >> 2;
++            const int v_shift = (t & 3) * 8;
++#pragma unroll 4
++            for (int j = 0; j < TILE; ++j) {
++                const uint32_t vb = (vw8[j][v_word] >> v_shift) & 0xFFu;
++                pv = __fmaf_rn(ps[j], tf_common::e4m3f(vb), pv);
++            }
++            o = __fmaf_rn(o, alpha, pv);
++        }
++        if (nch == 1) {
++            if (t == 0) sm_den = den;
++            last_o = o;
++        } else {
++            const int64_t base = (static_cast<int64_t>(rq) * NCH + c) * H + head;
++            PO[base * HD + t] = o;
++            if (t == 0) {
++                PM[base] = m;
++                PL[base] = den;
++            }
++        }
++    }
++    float final_o = last_o, final_den = 0.0f;
++    if (nch == 1) {
++        __syncthreads();
++        final_den = sm_den;
++    } else {
++        __threadfence();
++        __syncthreads();
++        const int done_idx = (row_off + rq) * H + head;
++        if (t == 0) sm_ticket = atomicAdd(&DONE[done_idx], 1u);
++        __syncthreads();
++        if (sm_ticket != static_cast<unsigned int>(active_blocks - 1)) return;
++        __threadfence();
++        float m = -INFINITY, den = 0.0f, o = 0.0f;
++        for (int c = 0; c < nch; ++c) {
++            const int64_t base = (static_cast<int64_t>(rq) * NCH + c) * H + head;
++            const float cm = __ldcg(&PM[base]), cl = __ldcg(&PL[base]);
++            const bool active = cl > 0.0f;
++            const float next = active ? fmaxf(m, cm) : m;
++            const float a = active ? (m == -INFINITY ? 0.0f : tf_exp(__fsub_rn(m, next))) : 1.0f;
++            const float b = active ? tf_exp(__fsub_rn(cm, next)) : 0.0f;
++            o = __fmaf_rn(o, a, __fmul_rn(__ldcg(&PO[base * HD + t]), b));
++            den = __fmaf_rn(den, a, __fmul_rn(cl, b));
++            m = next;
++        }
++        if (t == 0) DONE[done_idx] = 0u;
++        final_o = o;
++        final_den = den;
++    }
++    const float y_bf = bfr(__fdiv_rn(final_o, final_den));
+     const int64_t row = static_cast<int64_t>(row_off) + rq;
+     const int64_t D = static_cast<int64_t>(H) * HD;
+-    const float g = bf(GQKV[row * 4 * D + head * HD + d]);
++    const float g = bf(GQKV[row * 4 * D + head * HD + t]);
+     const float sg_val = bfr(__frcp_rn(__fadd_rn(1.0f, expf(-g))));
+-    OUT[row * D + head * HD + d] = __float2bfloat16_rn(__fmul_rn(sg_val, y_bf));
++    OUT[row * D + head * HD + t] = __float2bfloat16_rn(__fmul_rn(sg_val, y_bf));
++}
++
++// =============================================================================================================
++// Dedicated GB10 Tensor-Core (m16n8k16) W4A16 NVFP4 Decode GEMM + Fused gate_up SwiGLU
++// Reads the exact existing qmmf/modelopt_pack NVFP4 layout ([npad/64][KG][8][32][2] uint32 words +
++// [npad/64][KG][64][4] uint8 E4M3 scales) directly into mma.m16n8k16 B-fragments with zero cluster syncs,
++// zero SMEM staging for X/W, intra-CTA warp split-K, PDL weight-first prefetch, and 100% bit-identical
++// row-independent FP32 accumulation across M = 1..128 (drafted == serial, concurrent == alone).
++// =============================================================================================================
++namespace tf_hrm_gemv {
++
++template <bool LE8>
++__device__ __forceinline__ void tc_accum_group(const uint2 u, const uint2 sv, const __nv_bfloat16* __restrict__ X,
++                                               int m0, int m_cnt, int K, int g, int r0, int lk, float (&acc)[4]) {
++    const bool ok0 = r0 < m_cnt;
++    const bool ok1 = !LE8 && (r0 + 8) < m_cnt;
++    const __nv_bfloat16* x0_row = ok0 ? (X + static_cast<size_t>(m0 + r0) * K + g * 64 + 2 * lk) : nullptr;
++    const __nv_bfloat16* x1_row = ok1 ? (X + static_cast<size_t>(m0 + r0 + 8) * K + g * 64 + 2 * lk) : nullptr;
++#pragma unroll
++    for (int kt = 0; kt < 4; ++kt) {
++        uint32_t b0, b1;
++        tf_hrm::fp4_pairs(kt < 2 ? u.x : u.y, kt & 1, b0, b1);
++        const int off = kt * 16;
++        const uint32_t a0 = ok0 ? __ldg(reinterpret_cast<const uint32_t*>(x0_row + off)) : 0u;
++        const uint32_t a2 = ok0 ? __ldg(reinterpret_cast<const uint32_t*>(x0_row + off + 8)) : 0u;
++        const uint32_t a1 = ok1 ? __ldg(reinterpret_cast<const uint32_t*>(x1_row + off)) : 0u;
++        const uint32_t a3 = ok1 ? __ldg(reinterpret_cast<const uint32_t*>(x1_row + off + 8)) : 0u;
++        float d[4];
++        qmm_frag::mma0(d, a0, a1, a2, a3, b0, b1);
++        const float s0 = tf_common::e4m3f((sv.x >> (8 * kt)) & 0xFFu);
++        const float s1 = tf_common::e4m3f((sv.y >> (8 * kt)) & 0xFFu);
++        acc[0] = __fmaf_rn(d[0], s0, acc[0]);
++        acc[1] = __fmaf_rn(d[1], s1, acc[1]);
++        if constexpr (!LE8) {
++            acc[2] = __fmaf_rn(d[2], s0, acc[2]);
++            acc[3] = __fmaf_rn(d[3], s1, acc[3]);
++        }
++    }
++}
++
++template <bool LE8>
++__device__ __forceinline__ void store_pair(const float (&acc)[4], float global_scale, __nv_bfloat16* __restrict__ Y,
++                                           int m0, int m_cnt, int N, int r0, int col0) {
++    if (r0 < m_cnt && col0 + 1 < N) {
++        *reinterpret_cast<__nv_bfloat162*>(Y + static_cast<size_t>(m0 + r0) * N + col0) =
++            __floats2bfloat162_rn(acc[0] * global_scale, acc[1] * global_scale);
++    }
++    if constexpr (!LE8) {
++        if (r0 + 8 < m_cnt && col0 + 1 < N) {
++            *reinterpret_cast<__nv_bfloat162*>(Y + static_cast<size_t>(m0 + r0 + 8) * N + col0) =
++                __floats2bfloat162_rn(acc[2] * global_scale, acc[3] * global_scale);
++        }
++    }
+ }
++
++// Narrow-N projections (o_proj, down_proj): 1 CTA per 8 output columns, 4 warps splitting K inside the CTA (zero clusters!).
++template <bool LE8>
++__device__ __forceinline__ void fp4_gemv_sk_body(const __nv_bfloat16* __restrict__ X, const uint32_t* __restrict__ W,
++                                                 const uint8_t* __restrict__ S, float global_scale,
++                                                 __nv_bfloat16* __restrict__ Y, int M, int N, int K) {
++    __shared__ float smem[4][32][LE8 ? 2 : 4];
++    tf_hrm::grid_launch();
++    const int grp = blockIdx.x;
++    const int t = grp >> 3, j = grp & 7;
++    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
++    const int r0 = lane >> 2, lk = lane & 3;
++    const int col0 = t * 64 + j * 8 + lk * 2;
++    const int c_local = j * 8 + lk * 2;
++    const int m0 = blockIdx.y * 16;
++    const int m_cnt = M - m0 < 16 ? M - m0 : 16;
++    const int KG = K >> 6;
++    if (m_cnt <= 0) return;
++
++    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
++
++    uint2 u_cur = make_uint2(0u, 0u), sv_cur = make_uint2(0u, 0u);
++    if (warp < KG) {
++        const size_t tg = static_cast<size_t>(t) * KG + warp;
++        u_cur = __ldg(reinterpret_cast<const uint2*>(W + tg * 512) + j * 32 + lane);
++        sv_cur = __ldg(reinterpret_cast<const uint2*>(S + tg * 256 + c_local * 4));
++    }
++    tf_hrm::grid_wait();
++
++    for (int g = warp; g < KG; g += 4) {
++        uint2 u_next = make_uint2(0u, 0u), sv_next = make_uint2(0u, 0u);
++        if (g + 4 < KG) {
++            const size_t tg_next = static_cast<size_t>(t) * KG + (g + 4);
++            u_next = __ldg(reinterpret_cast<const uint2*>(W + tg_next * 512) + j * 32 + lane);
++            sv_next = __ldg(reinterpret_cast<const uint2*>(S + tg_next * 256 + c_local * 4));
++        }
++        tc_accum_group<LE8>(u_cur, sv_cur, X, m0, m_cnt, K, g, r0, lk, acc);
++        u_cur = u_next;
++        sv_cur = sv_next;
++    }
++
++    smem[warp][lane][0] = acc[0];
++    smem[warp][lane][1] = acc[1];
++    if constexpr (!LE8) {
++        smem[warp][lane][2] = acc[2];
++        smem[warp][lane][3] = acc[3];
++    }
++    __syncthreads();
++    if (warp == 0) {
++        float tot[4];
++        tot[0] = (smem[0][lane][0] + smem[1][lane][0]) + (smem[2][lane][0] + smem[3][lane][0]);
++        tot[1] = (smem[0][lane][1] + smem[1][lane][1]) + (smem[2][lane][1] + smem[3][lane][1]);
++        if constexpr (!LE8) {
++            tot[2] = (smem[0][lane][2] + smem[1][lane][2]) + (smem[2][lane][2] + smem[3][lane][2]);
++            tot[3] = (smem[0][lane][3] + smem[1][lane][3]) + (smem[2][lane][3] + smem[3][lane][3]);
++        }
++        store_pair<LE8>(tot, global_scale, Y, m0, m_cnt, N, r0, col0);
++    }
++}
++
++// Wide-N projections (gqkv): 1 CTA per 32 output columns, 4 warps x 8 cols each (zero split-K, zero __syncthreads()!).
++template <bool LE8>
++__device__ __forceinline__ void fp4_gemv_wide_body(const __nv_bfloat16* __restrict__ X, const uint32_t* __restrict__ W,
++                                                   const uint8_t* __restrict__ S, float global_scale,
++                                                   __nv_bfloat16* __restrict__ Y, int M, int N, int K) {
++    tf_hrm::grid_launch();
++    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
++    const int grp = blockIdx.x * 4 + warp;
++    const int t = grp >> 3, j = grp & 7;
++    const int r0 = lane >> 2, lk = lane & 3;
++    const int col0 = t * 64 + j * 8 + lk * 2;
++    const int c_local = j * 8 + lk * 2;
++    const int m0 = blockIdx.y * 16;
++    const int m_cnt = M - m0 < 16 ? M - m0 : 16;
++    const int KG = K >> 6;
++    if (m_cnt <= 0 || grp * 8 >= N) return;
++
++    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
++
++    uint2 u_cur = make_uint2(0u, 0u), sv_cur = make_uint2(0u, 0u);
++    if (KG > 0) {
++        const size_t tg = static_cast<size_t>(t) * KG;
++        u_cur = __ldg(reinterpret_cast<const uint2*>(W + tg * 512) + j * 32 + lane);
++        sv_cur = __ldg(reinterpret_cast<const uint2*>(S + tg * 256 + c_local * 4));
++    }
++    tf_hrm::grid_wait();
++
++    for (int g = 0; g < KG; ++g) {
++        uint2 u_next = make_uint2(0u, 0u), sv_next = make_uint2(0u, 0u);
++        if (g + 1 < KG) {
++            const size_t tg_next = static_cast<size_t>(t) * KG + (g + 1);
++            u_next = __ldg(reinterpret_cast<const uint2*>(W + tg_next * 512) + j * 32 + lane);
++            sv_next = __ldg(reinterpret_cast<const uint2*>(S + tg_next * 256 + c_local * 4));
++        }
++        tc_accum_group<LE8>(u_cur, sv_cur, X, m0, m_cnt, K, g, r0, lk, acc);
++        u_cur = u_next;
++        sv_cur = sv_next;
++    }
++
++    store_pair<LE8>(acc, global_scale, Y, m0, m_cnt, N, r0, col0);
++}
++
++// Fused gate_up NVFP4 Tensor-Core GEMM + SwiGLU: 1 CTA per 8 output pairs (64 threads = 2 warps splitting K),
++// reading X once for both gate and up and fusing bf16(bf16(silu(gate)) * up) in registers (eliminates silu_mul).
++template <bool LE8>
++__device__ __forceinline__ void fp4_swiglu_body(const __nv_bfloat16* __restrict__ X, const uint32_t* __restrict__ W,
++                                                const uint8_t* __restrict__ S, float global_scale,
++                                                __nv_bfloat16* __restrict__ Y, int M, int mid, int K) {
++    using tf_glue::rbf;
++    using tf_glue::tf_silu;
++    __shared__ float sm_g[2][32][LE8 ? 2 : 4];
++    __shared__ float sm_u[2][32][LE8 ? 2 : 4];
++    tf_hrm::grid_launch();
++    const int grp = blockIdx.x;
++    const int t = grp >> 3, j = grp & 7;
++    const int t_up = t + (mid >> 6);
++    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
++    const int r0 = lane >> 2, lk = lane & 3;
++    const int col0 = t * 64 + j * 8 + lk * 2;
++    const int c_local = j * 8 + lk * 2;
++    const int m0 = blockIdx.y * 16;
++    const int m_cnt = M - m0 < 16 ? M - m0 : 16;
++    const int KG = K >> 6;
++    if (m_cnt <= 0) return;
++
++    float ga[4] = {0.0f, 0.0f, 0.0f, 0.0f};
++    float ua[4] = {0.0f, 0.0f, 0.0f, 0.0f};
++
++    uint2 ug_cur = make_uint2(0u, 0u), uu_cur = make_uint2(0u, 0u);
++    uint2 sg_cur = make_uint2(0u, 0u), su_cur = make_uint2(0u, 0u);
++    if (warp < KG) {
++        const size_t tg_g = static_cast<size_t>(t) * KG + warp;
++        const size_t tg_u = static_cast<size_t>(t_up) * KG + warp;
++        ug_cur = __ldg(reinterpret_cast<const uint2*>(W + tg_g * 512) + j * 32 + lane);
++        sg_cur = __ldg(reinterpret_cast<const uint2*>(S + tg_g * 256 + c_local * 4));
++        uu_cur = __ldg(reinterpret_cast<const uint2*>(W + tg_u * 512) + j * 32 + lane);
++        su_cur = __ldg(reinterpret_cast<const uint2*>(S + tg_u * 256 + c_local * 4));
++    }
++    tf_hrm::grid_wait();
++
++    const bool ok0 = r0 < m_cnt;
++    const bool ok1 = !LE8 && (r0 + 8) < m_cnt;
++    for (int g = warp; g < KG; g += 2) {
++        uint2 ug_next = make_uint2(0u, 0u), uu_next = make_uint2(0u, 0u);
++        uint2 sg_next = make_uint2(0u, 0u), su_next = make_uint2(0u, 0u);
++        if (g + 2 < KG) {
++            const size_t tg_g = static_cast<size_t>(t) * KG + (g + 2);
++            const size_t tg_u = static_cast<size_t>(t_up) * KG + (g + 2);
++            ug_next = __ldg(reinterpret_cast<const uint2*>(W + tg_g * 512) + j * 32 + lane);
++            sg_next = __ldg(reinterpret_cast<const uint2*>(S + tg_g * 256 + c_local * 4));
++            uu_next = __ldg(reinterpret_cast<const uint2*>(W + tg_u * 512) + j * 32 + lane);
++            su_next = __ldg(reinterpret_cast<const uint2*>(S + tg_u * 256 + c_local * 4));
++        }
++        const __nv_bfloat16* x0_row = ok0 ? (X + static_cast<size_t>(m0 + r0) * K + g * 64 + 2 * lk) : nullptr;
++        const __nv_bfloat16* x1_row = ok1 ? (X + static_cast<size_t>(m0 + r0 + 8) * K + g * 64 + 2 * lk) : nullptr;
++#pragma unroll
++        for (int kt = 0; kt < 4; ++kt) {
++            uint32_t gb0, gb1, ub0, ub1;
++            tf_hrm::fp4_pairs(kt < 2 ? ug_cur.x : ug_cur.y, kt & 1, gb0, gb1);
++            tf_hrm::fp4_pairs(kt < 2 ? uu_cur.x : uu_cur.y, kt & 1, ub0, ub1);
++            const int off = kt * 16;
++            const uint32_t a0 = ok0 ? __ldg(reinterpret_cast<const uint32_t*>(x0_row + off)) : 0u;
++            const uint32_t a2 = ok0 ? __ldg(reinterpret_cast<const uint32_t*>(x0_row + off + 8)) : 0u;
++            const uint32_t a1 = ok1 ? __ldg(reinterpret_cast<const uint32_t*>(x1_row + off)) : 0u;
++            const uint32_t a3 = ok1 ? __ldg(reinterpret_cast<const uint32_t*>(x1_row + off + 8)) : 0u;
++            float dg[4], du[4];
++            qmm_frag::mma0(dg, a0, a1, a2, a3, gb0, gb1);
++            qmm_frag::mma0(du, a0, a1, a2, a3, ub0, ub1);
++            const float gs0 = tf_common::e4m3f((sg_cur.x >> (8 * kt)) & 0xFFu);
++            const float gs1 = tf_common::e4m3f((sg_cur.y >> (8 * kt)) & 0xFFu);
++            const float us0 = tf_common::e4m3f((su_cur.x >> (8 * kt)) & 0xFFu);
++            const float us1 = tf_common::e4m3f((su_cur.y >> (8 * kt)) & 0xFFu);
++            ga[0] = __fmaf_rn(dg[0], gs0, ga[0]);
++            ga[1] = __fmaf_rn(dg[1], gs1, ga[1]);
++            ua[0] = __fmaf_rn(du[0], us0, ua[0]);
++            ua[1] = __fmaf_rn(du[1], us1, ua[1]);
++            if constexpr (!LE8) {
++                ga[2] = __fmaf_rn(dg[2], gs0, ga[2]);
++                ga[3] = __fmaf_rn(dg[3], gs1, ga[3]);
++                ua[2] = __fmaf_rn(du[2], us0, ua[2]);
++                ua[3] = __fmaf_rn(du[3], us1, ua[3]);
++            }
++        }
++        ug_cur = ug_next;
++        sg_cur = sg_next;
++        uu_cur = uu_next;
++        su_cur = su_next;
++    }
++
++    sm_g[warp][lane][0] = ga[0];
++    sm_g[warp][lane][1] = ga[1];
++    sm_u[warp][lane][0] = ua[0];
++    sm_u[warp][lane][1] = ua[1];
++    if constexpr (!LE8) {
++        sm_g[warp][lane][2] = ga[2];
++        sm_g[warp][lane][3] = ga[3];
++        sm_u[warp][lane][2] = ua[2];
++        sm_u[warp][lane][3] = ua[3];
++    }
++    __syncthreads();
++    if (warp == 0 && col0 + 1 < mid) {
++        if (ok0) {
++            const float g0 = bfr((sm_g[0][lane][0] + sm_g[1][lane][0]) * global_scale);
++            const float g1 = bfr((sm_g[0][lane][1] + sm_g[1][lane][1]) * global_scale);
++            const float u0 = bfr((sm_u[0][lane][0] + sm_u[1][lane][0]) * global_scale);
++            const float u1 = bfr((sm_u[0][lane][1] + sm_u[1][lane][1]) * global_scale);
++            *reinterpret_cast<__nv_bfloat162*>(Y + static_cast<size_t>(m0 + r0) * mid + col0) =
++                __floats2bfloat162_rn(__fmul_rn(rbf(tf_silu(g0)), u0), __fmul_rn(rbf(tf_silu(g1)), u1));
++        }
++        if constexpr (!LE8) {
++            if (ok1) {
++                const float g2 = bfr((sm_g[0][lane][2] + sm_g[1][lane][2]) * global_scale);
++                const float g3 = bfr((sm_g[0][lane][3] + sm_g[1][lane][3]) * global_scale);
++                const float u2 = bfr((sm_u[0][lane][2] + sm_u[1][lane][2]) * global_scale);
++                const float u3 = bfr((sm_u[0][lane][3] + sm_u[1][lane][3]) * global_scale);
++                *reinterpret_cast<__nv_bfloat162*>(Y + static_cast<size_t>(m0 + r0 + 8) * mid + col0) =
++                    __floats2bfloat162_rn(__fmul_rn(rbf(tf_silu(g2)), u2), __fmul_rn(rbf(tf_silu(g3)), u3));
++            }
++        }
++    }
++}
++
++}  // namespace tf_hrm_gemv
++
++#define TF_HRM_GEMV_INST(TAG, LE8)                                                                                         \
++    extern "C" __global__ void __launch_bounds__(128) tf_hrm_fp4_gemv_sk_##TAG(                                            \
++        const __nv_bfloat16* __restrict__ X, const uint32_t* __restrict__ W, const uint8_t* __restrict__ S,                \
++        float global_scale, __nv_bfloat16* __restrict__ Y, int M, int N, int K) {                                          \
++        tf_hrm_gemv::fp4_gemv_sk_body<LE8>(X, W, S, global_scale, Y, M, N, K);                                             \
++    }                                                                                                                      \
++    extern "C" __global__ void __launch_bounds__(128) tf_hrm_fp4_gemv_wide_##TAG(                                          \
++        const __nv_bfloat16* __restrict__ X, const uint32_t* __restrict__ W, const uint8_t* __restrict__ S,                \
++        float global_scale, __nv_bfloat16* __restrict__ Y, int M, int N, int K) {                                          \
++        tf_hrm_gemv::fp4_gemv_wide_body<LE8>(X, W, S, global_scale, Y, M, N, K);                                           \
++    }                                                                                                                      \
++    extern "C" __global__ void __launch_bounds__(64) tf_hrm_fp4_swiglu_##TAG(                                              \
++        const __nv_bfloat16* __restrict__ X, const uint32_t* __restrict__ W, const uint8_t* __restrict__ S,                \
++        float global_scale, __nv_bfloat16* __restrict__ Y, int M, int mid, int K) {                                        \
++        tf_hrm_gemv::fp4_swiglu_body<LE8>(X, W, S, global_scale, Y, M, mid, K);                                            \
++    }
++
++TF_HRM_GEMV_INST(8, true)
++TF_HRM_GEMV_INST(16, false)
++#undef TF_HRM_GEMV_INST
+diff --git a/zig/kernels/cuda/tree_round.cu b/zig/kernels/cuda/tree_round.cu
+index bfba672..f708737 100644
+--- a/zig/kernels/cuda/tree_round.cu
++++ b/zig/kernels/cuda/tree_round.cu
+@@ -75,6 +75,109 @@ extern "C" __global__ void __launch_bounds__(256) tf_round_bf16_argmax(const uin
+     if (lane == 0) picks[row] = {masks[0] != 0 ? INVALID : ids[0], masks[0]};
+ }
+ 
++// Partial argmax record for parallel large-vocab reduction (16-byte aligned).
++struct ArgmaxPart {
++    float value;
++    uint32_t id;
++    uint32_t mask;
++    uint32_t pad;
++};
++
++// Grid (nparts, rows), 256 threads: stage 1 of parallel bit-exact bf16 argmax over large vocabularies.
++extern "C" __global__ void __launch_bounds__(256) tf_round_bf16_argmax_part(const uint16_t* __restrict__ logits,
++                                                                            ArgmaxPart* __restrict__ parts,
++                                                                            uint32_t vocab, uint32_t stride,
++                                                                            uint32_t nparts) {
++    __shared__ float values[256];
++    __shared__ uint32_t ids[256], masks[256];
++    const uint32_t part = blockIdx.x, row = blockIdx.y, lane = threadIdx.x;
++    const uint32_t slice = ((vocab / 8 + nparts - 1) / nparts) * 8;
++    const uint32_t t0 = part * slice;
++    const uint32_t t1 = t0 < vocab ? (t0 + slice < vocab ? t0 + slice : vocab) : vocab;
++    const uint16_t* src = logits + static_cast<uint64_t>(row) * stride;
++    float best = -INFINITY;
++    uint32_t id = INVALID, mask = 0;
++    uint32_t token = t0 + lane * 8;
++    for (; token + 8 <= t1; token += 256 * 8) {
++        const uint4 v = *reinterpret_cast<const uint4*>(src + token);
++        const uint32_t w[4] = {v.x, v.y, v.z, v.w};
++#pragma unroll
++        for (int i = 0; i < 4; ++i) {
++            const uint32_t tok0 = token + 2 * i;
++            const float f0 = __uint_as_float((w[i] & 0xFFFFu) << 16);
++            if (!isfinite(f0)) mask |= isnan(f0) ? 1u : f0 > 0 ? 2u : 4u;
++            else if (id == INVALID || f0 > best || (f0 == best && tok0 < id)) {
++                best = f0;
++                id = tok0;
++            }
++            const uint32_t tok1 = tok0 + 1;
++            const float f1 = __uint_as_float(w[i] & 0xFFFF0000u);
++            if (!isfinite(f1)) mask |= isnan(f1) ? 1u : f1 > 0 ? 2u : 4u;
++            else if (id == INVALID || f1 > best || (f1 == best && tok1 < id)) {
++                best = f1;
++                id = tok1;
++            }
++        }
++    }
++    for (uint32_t tail = t0 + ((t1 > t0 ? (t1 - t0) : 0) & ~7u) + lane; tail < t1; tail += 256) {
++        const float value = __uint_as_float(static_cast<uint32_t>(src[tail]) << 16);
++        if (!isfinite(value)) mask |= isnan(value) ? 1u : value > 0 ? 2u : 4u;
++        else if (id == INVALID || value > best || (value == best && tail < id)) {
++            best = value;
++            id = tail;
++        }
++    }
++    values[lane] = best;
++    ids[lane] = id;
++    masks[lane] = mask;
++    __syncthreads();
++    for (uint32_t step = 128; step > 0; step >>= 1) {
++        if (lane < step) {
++            const float other = values[lane + step];
++            const uint32_t other_id = ids[lane + step];
++            if (other_id != INVALID && (ids[lane] == INVALID || other > values[lane] || (other == values[lane] && other_id < ids[lane]))) {
++                values[lane] = other;
++                ids[lane] = other_id;
++            }
++            masks[lane] |= masks[lane + step];
++        }
++        __syncthreads();
++    }
++    if (lane == 0) parts[static_cast<uint64_t>(row) * nparts + part] = {values[0], ids[0], masks[0], 0u};
++}
++
++// Grid (rows), 64 threads: stage 2 merges nparts <= 64 partial argmax records into picks[row] (bit-exact).
++extern "C" __global__ void __launch_bounds__(64) tf_round_bf16_argmax_merge(const ArgmaxPart* __restrict__ parts,
++                                                                            Pick* __restrict__ picks, uint32_t nparts) {
++    __shared__ float values[64];
++    __shared__ uint32_t ids[64], masks[64];
++    const uint32_t row = blockIdx.x, lane = threadIdx.x;
++    if (lane < nparts) {
++        const ArgmaxPart p = parts[static_cast<uint64_t>(row) * nparts + lane];
++        values[lane] = p.value;
++        ids[lane] = p.id;
++        masks[lane] = p.mask;
++    } else {
++        values[lane] = -INFINITY;
++        ids[lane] = INVALID;
++        masks[lane] = 0u;
++    }
++    __syncthreads();
++    for (uint32_t step = 32; step > 0; step >>= 1) {
++        if (lane < step) {
++            const float other = values[lane + step];
++            const uint32_t other_id = ids[lane + step];
++            if (other_id != INVALID && (ids[lane] == INVALID || other > values[lane] || (other == values[lane] && other_id < ids[lane]))) {
++                values[lane] = other;
++                ids[lane] = other_id;
++            }
++            masks[lane] |= masks[lane + step];
++        }
++        __syncthreads();
++    }
++    if (lane == 0) picks[row] = {masks[0] != 0 ? INVALID : ids[0], masks[0]};
++}
++
+ // out[t]: tree t's verified round (core/tree_round.oracle), one thread a tree.
+ extern "C" __global__ void tf_tree_round_match(const uint32_t* __restrict__ tokens, const int32_t* __restrict__ parents,
+                                                const Pick* __restrict__ picks, const uint32_t* __restrict__ eos,
+diff --git a/zig/src/cuda/tree_round.zig b/zig/src/cuda/tree_round.zig
+index c3aaf65..79cd67a 100644
+--- a/zig/src/cuda/tree_round.zig
++++ b/zig/src/cuda/tree_round.zig
+@@ -29,9 +29,15 @@ pub const Result = extern struct {
+ /// One tree of a round: its rows of tokens, parents (tree-local, -1 at the root) and picks, its budget and EOS ids.
+ pub const Tree = extern struct { first: u32, rows: u32, budget: u32, eos_first: u32 = 0, eos_count: u32 = 0 };
+ 
++/// Partial argmax record for parallel large-vocab reduction (tree_round.cu's ArgmaxPart).
++pub const ArgmaxPart = extern struct { value: f32, id: u32, mask: u32, pad: u32 };
++pub const argmax_parts: usize = 64;
++
+ /// tree_round.cu's kernels, resolved from the loaded `tree_round` module (kernels.tree_round).
+ pub const Kernels = struct {
+     argmax_fn: Function,
++    argmax_part_fn: ?Function = null,
++    argmax_merge_fn: ?Function = null,
+     match_fn: Function,
+     keep_fn: Function,
+     gather_fn: Function,
+@@ -39,7 +45,7 @@ pub const Kernels = struct {
+     ids_fn: Function,
+ 
+     pub fn resolve(mod: Module) !Kernels {
+-        return .{ .argmax_fn = try mod.function("tf_round_bf16_argmax"), .match_fn = try mod.function("tf_tree_round_match"), .keep_fn = try mod.function("tf_round_keep_rows"), .gather_fn = try mod.function("tf_round_gather_rows"), .head_fn = try mod.function("tf_round_keep_head"), .ids_fn = try mod.function("tf_round_pick_ids") };
++        return .{ .argmax_fn = try mod.function("tf_round_bf16_argmax"), .argmax_part_fn = try mod.function("tf_round_bf16_argmax_part"), .argmax_merge_fn = try mod.function("tf_round_bf16_argmax_merge"), .match_fn = try mod.function("tf_tree_round_match"), .keep_fn = try mod.function("tf_round_keep_rows"), .gather_fn = try mod.function("tf_round_gather_rows"), .head_fn = try mod.function("tf_round_keep_head"), .ids_fn = try mod.function("tf_round_pick_ids") };
+     }
+ 
+     /// ids i32 [rows]: each pick's token, or `fallback` for one with none (its flag stays in the picks).
+@@ -66,6 +72,26 @@ pub const Kernels = struct {
+         try launch_.launch(g.argmax_fn, .{ .grid = .{ .x = @intCast(rows), .y = 1, .z = 1 }, .block = .{ .x = 256 } }, s, &a);
+     }
+ 
++    /// Parallel 2-stage bit-exact argmax across `argmax_parts` blocks per row for large vocabularies.
++    pub fn argmaxParallel(g: *const Kernels, s: Stream, logits: u64, parts: u64, picks: u64, rows: usize, vocab: usize, stride: usize) !void {
++        if (rows == 0) return;
++        if (vocab == 0 or stride < vocab) return error.BadRoundShape;
++        const part_fn = g.argmax_part_fn orelse return g.argmax(s, logits, picks, rows, vocab, stride);
++        const merge_fn = g.argmax_merge_fn orelse return g.argmax(s, logits, picks, rows, vocab, stride);
++        var a: launch_.Args = .{};
++        a.add(logits);
++        a.add(parts);
++        a.add(@as(u32, @intCast(vocab)));
++        a.add(@as(u32, @intCast(stride)));
++        a.add(@as(u32, argmax_parts));
++        try launch_.launch(part_fn, .{ .grid = .{ .x = argmax_parts, .y = @intCast(rows), .z = 1 }, .block = .{ .x = 256 } }, s, &a);
++        var b: launch_.Args = .{};
++        b.add(parts);
++        b.add(picks);
++        b.add(@as(u32, argmax_parts));
++        try launch_.launch(merge_fn, .{ .grid = .{ .x = @intCast(rows), .y = 1, .z = 1 }, .block = .{ .x = argmax_parts } }, s, &b);
++    }
++
+     /// results[t] for `count` trees (Tree [count] at `trees`): each tree's verified path and emitted tokens.
+     pub fn match(g: *const Kernels, s: Stream, tokens: u64, parents: u64, picks: u64, eos: u64, trees: u64, results: u64, vocab: usize, count: usize) !void {
+         if (count == 0) return;
+diff --git a/zig/src/cuda_dense/draws.zig b/zig/src/cuda_dense/draws.zig
+index 770d2cd..ce05a8a 100644
+--- a/zig/src/cuda_dense/draws.zig
++++ b/zig/src/cuda_dense/draws.zig
+@@ -5,6 +5,8 @@ const kern = @import("kernels.zig");
+ const mdl = @import("model.zig");
+ 
+ const Pick = cuda.tree_round.Pick;
++const ArgmaxPart = cuda.tree_round.ArgmaxPart;
++const argmax_parts = cuda.tree_round.argmax_parts;
+ const round_rows = mdl.round_rows;
+ 
+ /// Drawn tokens a handle names (a ring; read before the round loop could wrap it).
+@@ -17,13 +19,14 @@ pub const Draws = struct {
+     vocab: usize,
+     tok: cuda.DeviceBuffer, // drawn tokens (u32): the handle ring, then a round's rows
+     picks: cuda.DeviceBuffer, // argmax picks (Pick), the same entries
++    parts: ?cuda.DeviceBuffer = null, // parallel argmax partial records [round_rows, argmax_parts]
+     greedy: []bool, // entry e of the ring (and the round's rows) is a pick, not a draw
+     meta: cuda.DeviceBuffer, // a draw's first position minus one, a window each
+     next: u64 = 0,
+ 
+     /// The device bytes `init` allocates: the token and pick entries and the metas.
+     pub fn openBytes() usize {
+-        return (ring + round_rows) * (4 + @sizeOf(Pick)) + round_rows * 16;
++        return (ring + round_rows) * (4 + @sizeOf(Pick)) + round_rows * (16 + argmax_parts * @sizeOf(ArgmaxPart));
+     }
+ 
+     pub fn init(gpa: std.mem.Allocator, d: *const cuda.Driver, k: *const kern.Kernels, s: cuda.Stream, vocab: usize) !Draws {
+@@ -34,14 +37,17 @@ pub const Draws = struct {
+         errdefer tok.free();
+         var picks = try cuda.DeviceBuffer.alloc(d, (ring + round_rows) * @sizeOf(Pick));
+         errdefer picks.free();
++        var parts = try cuda.DeviceBuffer.alloc(d, round_rows * argmax_parts * @sizeOf(ArgmaxPart));
++        errdefer parts.free();
+         const meta = try cuda.DeviceBuffer.alloc(d, round_rows * 16);
+-        return .{ .d = d, .k = k, .s = s, .vocab = vocab, .tok = tok, .picks = picks, .greedy = greedy, .meta = meta };
++        return .{ .d = d, .k = k, .s = s, .vocab = vocab, .tok = tok, .picks = picks, .parts = parts, .greedy = greedy, .meta = meta };
+     }
+ 
+     pub fn deinit(x: *Draws, gpa: std.mem.Allocator) void {
+         gpa.free(x.greedy);
+         x.tok.free();
+         x.picks.free();
++        if (x.parts) |*p| p.free();
+         x.meta.free();
+     }
+ 
+@@ -64,6 +70,12 @@ pub const Draws = struct {
+     pub fn pick(x: *Draws, sampled: bool, logits: u64, row0: usize, n: usize, at: usize) !void {
+         const v = x.vocab;
+         @memset(x.greedy[at..][0..n], !sampled);
++        if (v >= 32768 and v % 8 == 0) {
++            if (x.parts) |parts| {
++                try x.k.round.argmaxParallel(x.s, logits + row0 * v * 2, parts.ptr, x.picks.ptr + at * @sizeOf(Pick), n, v, v);
++                return;
++            }
++        }
+         try x.k.round.argmax(x.s, logits + row0 * v * 2, x.picks.ptr + at * @sizeOf(Pick), n, v, v);
+     }
+ 
+diff --git a/zig/src/cuda_dense/model.zig b/zig/src/cuda_dense/model.zig
+index 0ee03c6..3a6c25b 100644
+--- a/zig/src/cuda_dense/model.zig
++++ b/zig/src/cuda_dense/model.zig
+@@ -38,6 +38,7 @@ pub const Scratch = struct {
+     po: u64, // decode attention partials: o, m, l
+     pm: u64,
+     pl: u64,
++    attn_done: u64, // uint32 [round_rows * heads]: self-resetting atomic split-K chunk counter
+     logits: u64, // bf16 [round_rows, vocab]
+     part: u64, // the lane matmul's slice partials
+ };
+@@ -52,9 +53,10 @@ pub const Model = struct {
+     d: *const cuda.Driver,
+     g: Geometry,
+     context: usize, // the served window: a request's prompt and reply fit in it
++    kv8: bool = false, // E4M3 paged KV cache with per-head-row FP32 scales (--kv-cache fp8)
+     slots: usize = 0, // streams with a table row: none until attach
+     pages: usize = 0, // pages in the arena
+-    arena: u64 = 0, // [page][layer][K, V][512][kv width] bf16
++    arena: u64 = 0, // [page][layer][K, V][512][kv width] bf16 (or fp8 codes + scales when kv8)
+     table: u64 = 0, // int32 [slots][perSlot()]: slot s's page ids in position order
+     ids: []u32 = &.{}, // the tables on the host
+     caps: []usize = &.{}, // positions slot s's pages cover
+@@ -79,15 +81,15 @@ pub const Model = struct {
+     }
+ 
+     pub fn pageBytes(m: *const Model) u64 {
+-        return pages.pageBytes(m.g);
++        return pages.pageBytesFor(m.g, m.kv8);
+     }
+ 
+     pub fn layout(m: *const Model) kv.Layout {
+-        return pages.layout(m.g, m.context);
++        return pages.layoutFor(m.g, m.context, m.kv8);
+     }
+ 
+     pub fn streamBytes(m: *const Model) u64 {
+-        return pages.streamBytes(m.g, m.context);
++        return pages.streamBytesFor(m.g, m.context, m.kv8);
+     }
+ 
+     /// Decode attention's key chunks a row walks at most, and the blocks that walk them.
+@@ -99,6 +101,15 @@ pub const Model = struct {
+         return @min(m.chunks(), chunk_blocks);
+     }
+ 
++    /// Sub-page chunks (256 rows each, 2 per 512-row page) for single-kernel MHA decode attention.
++    pub fn subChunks(m: *const Model) usize {
++        return 2 * m.perSlot();
++    }
++
++    pub fn subChunkBlocks(m: *const Model) usize {
++        return @min(m.subChunks(), chunk_blocks);
++    }
++
+     fn alloc(m: *Model, bytes: usize) !u64 {
+         if (m.planned) |*p| {
+             p.* += (@max(bytes, 256) + 255) / 256 * 256;
+@@ -123,14 +134,18 @@ pub const Model = struct {
+         return .{ .acc = @max(g.acc, g.wide, g.hidden), .part = part };
+     }
+ 
+-    fn blank(gpa: std.mem.Allocator, d: *const cuda.Driver, g: Geometry, context: usize, lane: *const cuda.qmmf.Lane) Model {
++    fn blank(gpa: std.mem.Allocator, d: *const cuda.Driver, g: Geometry, context: usize, lane: *const cuda.qmmf.Lane, kv8: bool) Model {
+         const z = sizes(g, lane);
+-        return .{ .gpa = gpa, .d = d, .g = g, .context = context, .acc_width = z.acc, .part_bytes = z.part };
++        return .{ .gpa = gpa, .d = d, .g = g, .context = context, .kv8 = kv8, .acc_width = z.acc, .part_bytes = z.part };
+     }
+ 
+     /// The scratch and the RoPE table; the arena and tables come with attach, once the host has planned the pages.
+     pub fn init(gpa: std.mem.Allocator, d: *const cuda.Driver, s: cuda.Stream, g: Geometry, context: usize, lane: *const cuda.qmmf.Lane) !Model {
+-        var m = blank(gpa, d, g, context, lane);
++        return initKv8(gpa, d, s, g, context, lane, false);
++    }
++
++    pub fn initKv8(gpa: std.mem.Allocator, d: *const cuda.Driver, s: cuda.Stream, g: Geometry, context: usize, lane: *const cuda.qmmf.Lane, kv8: bool) !Model {
++        var m = blank(gpa, d, g, context, lane, kv8);
+         errdefer m.deinit();
+         errdefer cuda.completion.drain(d, s, "the dense engine's scratch uploads did not drain before their buffers were freed");
+         try m.build(s);
+@@ -139,7 +154,11 @@ pub const Model = struct {
+ 
+     /// The device bytes `init` allocates, counted by the same path without allocating.
+     pub fn openBytes(gpa: std.mem.Allocator, d: *const cuda.Driver, s: cuda.Stream, g: Geometry, context: usize, lane: *const cuda.qmmf.Lane) !usize {
+-        var m = blank(gpa, d, g, context, lane);
++        return openBytesKv8(gpa, d, s, g, context, lane, false);
++    }
++
++    pub fn openBytesKv8(gpa: std.mem.Allocator, d: *const cuda.Driver, s: cuda.Stream, g: Geometry, context: usize, lane: *const cuda.qmmf.Lane, kv8: bool) !usize {
++        var m = blank(gpa, d, g, context, lane, kv8);
+         m.planned = 0;
+         defer m.deinit();
+         try m.build(s);
+@@ -149,7 +168,8 @@ pub const Model = struct {
+     fn build(m: *Model, s: cuda.Stream) !void {
+         const g = m.g;
+         const r = scratchRows(g);
+-        const parts = round_rows * m.chunks() * g.heads;
++        const parts = round_rows * m.subChunks() * g.heads;
++        const done_bytes = round_rows * g.heads * 4;
+         m.s = .{
+             .ids = try m.alloc(r * 4),
+             .pos = try m.alloc(r * 4),
+@@ -166,9 +186,13 @@ pub const Model = struct {
+             .po = try m.alloc(parts * g.head_dim * 4),
+             .pm = try m.alloc(parts * 4),
+             .pl = try m.alloc(parts * 4),
++            .attn_done = try m.alloc(done_bytes),
+             .logits = try m.alloc(round_rows * g.vocab * 2),
+             .part = try m.alloc(m.part_bytes),
+         };
++        if (m.planned == null) {
++            try m.d.check(m.d.api.cuMemsetD8Async(m.s.attn_done, 0, done_bytes, s.handle), "cuMemsetD8Async");
++        }
+         const theta = g.theta orelse return;
+         m.inv = try m.alloc(rope.count(g.head_dim) * 4);
+         if (m.planned != null) return;
+@@ -246,6 +270,11 @@ pub const Model = struct {
+ 
+     /// Layer `layer`'s key (or value) cache as the kernels take it: its part of page 0.
+     pub fn cache(m: *const Model, layer: usize, value: bool) u64 {
++        if (m.kv8) {
++            const kvw = m.g.kvWidth();
++            const layer_bytes = 2 * pages.page_rows * (kvw + m.g.kv_heads * 4);
++            return m.arena + layer * layer_bytes + @as(usize, @intFromBool(value)) * pages.page_rows * kvw;
++        }
+         return m.arena + ((2 * layer + @intFromBool(value)) * pages.page_rows * m.g.kvWidth()) * 2;
+     }
+ 
+diff --git a/zig/src/cuda_dense/native.zig b/zig/src/cuda_dense/native.zig
+index a6e3f8a..ceca7df 100644
+--- a/zig/src/cuda_dense/native.zig
++++ b/zig/src/cuda_dense/native.zig
+@@ -37,8 +37,11 @@ fn TextOnly(comptime R: type) type {
+         pub const keeps_no_prompts = true;
+         pub const reasoning = C.reasoning;
+         pub const Room = C.Room;
+-        /// No vision, precision, kv8, prompt_int8, loops or rank field: the host refuses those flags by name.
+-        pub const Options = struct { context: usize, drafts: bool, segments: usize = 1, slide: bool = false, lanes: u32 = 8, lanes_fixed: bool = false, room: ?Room = null };
++        /// No vision, precision, prompt_int8, loops or rank field; kv8 only when the recipe opts in (`supports_kv8`).
++        pub const Options = if (@hasDecl(R, "supports_kv8") and R.supports_kv8)
++            struct { context: usize, drafts: bool, segments: usize = 1, slide: bool = false, lanes: u32 = 8, lanes_fixed: bool = false, room: ?Room = null, kv8: bool = false }
++        else
++            struct { context: usize, drafts: bool, segments: usize = 1, slide: bool = false, lanes: u32 = 8, lanes_fixed: bool = false, room: ?Room = null };
+         pub const Loaded = struct {
+             backend: lanes.backend.Backend,
+             facts: lanes.Model,
+@@ -169,11 +172,12 @@ pub fn Core(comptime R: type) type {
+             errdefer own.k.deinit();
+             own.own = try R.Kernels.load(ctx);
+             errdefer own.own.deinit();
++            const kv8 = if (@hasField(@TypeOf(o), "kv8")) o.kv8 else false;
+             const room: u64 = if (o.room) |r| r.read(r.ctx) orelse 0 else std.math.maxInt(u64);
+-            const model = try mdl.Model.openBytes(gpa, ctx.d, own.s, g, o.context, &own.k.lane);
++            const model = try mdl.Model.openBytesKv8(gpa, ctx.d, own.s, g, o.context, &own.k.lane, kv8);
+             const bytes = model + Dense.openBytes(g.vocab) + Dense.featureBytes(own.v, g.hidden);
+             if (bytes > room) return error.NoStreamFits;
+-            own.m = try mdl.Model.init(gpa, ctx.d, own.s, g, o.context, &own.k.lane);
++            own.m = try mdl.Model.initKv8(gpa, ctx.d, own.s, g, o.context, &own.k.lane, kv8);
+             errdefer own.m.deinit();
+             own.b = try Dense.init(gpa, ctx.d, &own.m, &own.k, &own.own, &own.w, own.s, own.v);
+             return own;
+diff --git a/zig/src/cuda_dense/pages.zig b/zig/src/cuda_dense/pages.zig
+index 83698ca..df25844 100644
+--- a/zig/src/cuda_dense/pages.zig
++++ b/zig/src/cuda_dense/pages.zig
+@@ -32,14 +32,28 @@ pub fn pageBytes(g: Geometry) u64 {
+     return pageElems(g) * 2;
+ }
+ 
++/// Bytes of one 512-row page in BF16 (kv8=false) or E4M3 + per-head-row FP32 scales (kv8=true).
++pub fn pageBytesFor(g: Geometry, kv8: bool) u64 {
++    if (!kv8) return pageBytes(g);
++    return @as(u64, g.layers) * 2 * page_rows * (g.kvWidth() + g.kv_heads * 4);
++}
++
+ /// Bytes of one stream at a whole `context`-token window: its pages and its table row.
+ pub fn streamBytes(g: Geometry, context: usize) u64 {
+-    return perSlot(context) * (pageBytes(g) + 4);
++    return streamBytesFor(g, context, false);
++}
++
++pub fn streamBytesFor(g: Geometry, context: usize, kv8: bool) u64 {
++    return perSlot(context) * (pageBytesFor(g, kv8) + 4);
+ }
+ 
+ /// What the host's pool plans: a token's keys and values over every layer, a stream's table row fixed.
+ pub fn layout(g: Geometry, context: usize) kv.Layout {
+-    const row: u64 = 2 * g.kvWidth() * 2;
++    return layoutFor(g, context, false);
++}
++
++pub fn layoutFor(g: Geometry, context: usize, kv8: bool) kv.Layout {
++    const row: u64 = if (kv8) 2 * (g.kvWidth() + g.kv_heads * 4) else 2 * g.kvWidth() * 2;
+     return kv.Layout.ofRows(.{ .kind = .full, .row = row, .layers = @intCast(g.layers) }, page_rows, perSlot(context) * 4, 0);
+ }
+ 
+diff --git a/zig/src/cuda_dense/pass.zig b/zig/src/cuda_dense/pass.zig
+index 4bec038..924bbf8 100644
+--- a/zig/src/cuda_dense/pass.zig
++++ b/zig/src/cuda_dense/pass.zig
+@@ -84,6 +84,11 @@ pub fn Pass(comptime R: type) type {
+             try p.k.prompt(p.s, q, kc, vc, out, p.chains[0].p0, p.rows, m.tableOf(p.chains[0].slot), m.pageElems());
+         }
+ 
++        /// Prompt attention over contiguous BF16 K and V buffers (`PT = 0`, used when KV pages are stored in FP8).
++        pub fn attendPromptContig(p: *const P, q: u64, kc: u64, vc: u64, out: u64) !void {
++            try p.k.prompt(p.s, q, kc, vc, out, p.chains[0].p0, p.rows, 0, 0);
++        }
++
+         /// out [rows, n] fp32 = x [rows, k] times `w`: the sums a recipe's own kernel rounds.
+         pub fn projectF32(p: *const P, w: Weight, x: u64, out: u64) !void {
+             try p.k.lane.matmulF32(p.s, x, w.k, p.rows, w, out, try p.part(w));
+diff --git a/zig/src/families/hrm_text/cuda_kernels.zig b/zig/src/families/hrm_text/cuda_kernels.zig
+index e54afcb..25e704e 100644
+--- a/zig/src/families/hrm_text/cuda_kernels.zig
++++ b/zig/src/families/hrm_text/cuda_kernels.zig
+@@ -1,15 +1,15 @@
+ //! HRM-Text's own CUDA launches beside the dense engine's (hrm_text.cu): scaled embedding rows, weightless RMS norms
+-//! and fused stack-turn norms with PDL launch_dependents, vectorized SwiGLU, fused gate|q|k|v RoPE + paged KV write,
+-//! strided prompt output gate, and MHA decode attention + fused output gate.
++//! and fused stack-turn norms with PDL launch_dependents, vectorized SwiGLU, fused gate|q|k|v RoPE + paged BF16/FP8 KV
++//! write, single-kernel sub-chunked MHA BF16/FP8 decode attention + fused output gate, and W4A16 NVFP4 decode GEMV.
+ const std = @import("std");
+ const cuda = @import("cuda");
+ const dense = @import("cuda_dense");
+ 
+ /// Threads a row kernel's block takes, one column each.
+ const row_threads = 256;
+-/// Threads a (row, head) RoPE block takes: dims j and j + 64 of a 128-dim head.
++/// Threads a (row, head) BF16 RoPE block takes: dims j and j + 64 of a 128-dim head.
+ const rope_threads = 64;
+-/// Threads an MHA (G = 1, HD = 128) decode attention block takes: one thread per head dim.
++/// Threads an MHA (G = 1, HD = 128) decode attention or FP8 RoPE block takes: one thread per head dim.
+ const mha_threads = 128;
+ 
+ fn int(x: usize) c_int {
+@@ -31,14 +31,21 @@ pub const Kernels = struct {
+     turn_rms_fn: cuda.Function,
+     silu_mul_fn: cuda.Function,
+     rope_kv_fn: cuda.Function,
++    rope_kv8_fn: cuda.Function,
+     gate_strided_fn: cuda.Function,
+-    mha_chunk_fn: cuda.Function,
+-    mha_merge_gate_fn: cuda.Function,
++    mha_bf16_fn: cuda.Function,
++    mha_fp8_fn: cuda.Function,
++    fp4_gemv_sk: [2]cuda.Function, // LE8 (rows <= 8), FULL (rows > 8, 16-row tiles)
++    fp4_gemv_wide: [2]cuda.Function,
++    fp4_swiglu: [2]cuda.Function,
++    use_gemv: bool,
++    pdl: bool,
+ 
+     pub fn load(ctx: *const cuda.Context) !Kernels {
+         if (!cuda.kernels.available) return error.BuiltWithoutKernels;
+         var mod = try cuda.Module.load(ctx.d, cuda.kernels.hrm_text);
+         errdefer mod.unload();
++        const cap_major = (try ctx.capability()) / 10;
+         return .{
+             .mod = mod,
+             .embed_fn = try mod.function("tf_hrm_embed"),
+@@ -47,9 +54,24 @@ pub const Kernels = struct {
+             .turn_rms_fn = try mod.function("tf_hrm_turn_rms"),
+             .silu_mul_fn = try mod.function("tf_hrm_silu_mul"),
+             .rope_kv_fn = try mod.function("tf_hrm_gqkv_rope_kv"),
++            .rope_kv8_fn = try mod.function("tf_hrm_gqkv_rope_kv8"),
+             .gate_strided_fn = try mod.function("tf_hrm_gate_strided"),
+-            .mha_chunk_fn = try mod.function("tf_hrm_attn_chunk_mha"),
+-            .mha_merge_gate_fn = try mod.function("tf_hrm_attn_merge_gate"),
++            .mha_bf16_fn = try mod.function("tf_hrm_attn_mha_bf16"),
++            .mha_fp8_fn = try mod.function("tf_hrm_attn_mha_fp8"),
++            .fp4_gemv_sk = .{
++                try mod.function("tf_hrm_fp4_gemv_sk_8"),
++                try mod.function("tf_hrm_fp4_gemv_sk_16"),
++            },
++            .fp4_gemv_wide = .{
++                try mod.function("tf_hrm_fp4_gemv_wide_8"),
++                try mod.function("tf_hrm_fp4_gemv_wide_16"),
++            },
++            .fp4_swiglu = .{
++                try mod.function("tf_hrm_fp4_swiglu_8"),
++                try mod.function("tf_hrm_fp4_swiglu_16"),
++            },
++            .use_gemv = dense.kernels.envFlag("TF_HRM_GEMV", true),
++            .pdl = dense.kernels.envFlag("TF_DENSE_PDL", true) and cap_major >= 9,
+         };
+     }
+ 
+@@ -57,6 +79,57 @@ pub const Kernels = struct {
+         k.mod.unload();
+     }
+ 
++    /// W4A16 NVFP4 Tensor-Core decode GEMM (`rows = 1..128`): narrow-N takes intra-CTA 4-warp split-K, wide-N 32 cols/CTA.
++    pub fn fp4Gemv(k: *const Kernels, s: cuda.Stream, x: u64, w: cuda.qmmf.Weight, y: u64, rows: usize) !void {
++        if (rows == 0) return;
++        const idx: usize = if (rows <= 8) 0 else 1;
++        const grid_y = (rows + 15) / 16;
++        var a: cuda.Args = .{};
++        a.add(x);
++        a.add(w.codes);
++        a.add(w.scales);
++        a.add(w.scale);
++        a.add(y);
++        a.add(int(rows));
++        a.add(int(w.n));
++        a.add(int(w.k));
++        if (w.n <= 2048) {
++            try cuda.launch.launch(k.fp4_gemv_sk[idx], .{
++                .grid = .{ .x = @intCast((w.n + 7) / 8), .y = @intCast(grid_y), .z = 1 },
++                .block = .{ .x = 128 },
++                .pdl = k.pdl,
++            }, s, &a);
++        } else {
++            try cuda.launch.launch(k.fp4_gemv_wide[idx], .{
++                .grid = .{ .x = @intCast((w.n + 31) / 32), .y = @intCast(grid_y), .z = 1 },
++                .block = .{ .x = 128 },
++                .pdl = k.pdl,
++            }, s, &a);
++        }
++    }
++
++    /// Fused NVFP4 Tensor-Core decode gate_up GEMM + SwiGLU (`w.n = 2 * mid`, `mid % 64 == 0`).
++    pub fn fp4SwiGlu(k: *const Kernels, s: cuda.Stream, x: u64, w: cuda.qmmf.Weight, y: u64, rows: usize) !void {
++        if (rows == 0) return;
++        const mid = w.n / 2;
++        const idx: usize = if (rows <= 8) 0 else 1;
++        const grid_y = (rows + 15) / 16;
++        var a: cuda.Args = .{};
++        a.add(x);
++        a.add(w.codes);
++        a.add(w.scales);
++        a.add(w.scale);
++        a.add(y);
++        a.add(int(rows));
++        a.add(int(mid));
++        a.add(int(w.k));
++        try cuda.launch.launch(k.fp4_swiglu[idx], .{
++            .grid = .{ .x = @intCast((mid + 7) / 8), .y = @intCast(grid_y), .z = 1 },
++            .block = .{ .x = 64 },
++            .pdl = k.pdl,
++        }, s, &a);
++    }
++
+     /// h [rows, d] = bf16(table[ids[row]] * scale).
+     pub fn embed(k: *const Kernels, s: cuda.Stream, ids: u64, table: u64, h: u64, rows: usize, d: usize, scale: f32) !void {
+         const grid = try rowGrid(rows, d) orelse return;
+@@ -107,7 +180,7 @@ pub const Kernels = struct {
+         try cuda.launch.launch(k.silu_mul_fn, .{ .grid = .{ .x = @intCast(rows), .y = @intCast((chunks + row_threads - 1) / row_threads) }, .block = .{ .x = row_threads } }, s, &a);
+     }
+ 
+-    /// From gqkv [rows, 4 heads x 128] bf16: q rotated to q, k rotated and v written directly to paged KC/VC.
++    /// From gqkv [rows, 4 heads x 128] bf16: q rotated to q, k rotated and v written directly to paged BF16 KC/VC.
+     pub fn gqkvRopeKv(k: *const Kernels, s: cuda.Stream, sg: dense.kernels.AttnSegs, gqkv: u64, inv: u64, pos: u64, q: u64, row_off: usize, rows: usize, heads: usize) !void {
+         if (rows == 0) return;
+         if (rows > std.math.maxInt(c_int) or 3 * heads > 65535) return error.RowShape;
+@@ -119,6 +192,18 @@ pub const Kernels = struct {
+         try cuda.launch.launch(k.rope_kv_fn, .{ .grid = .{ .x = @intCast(rows), .y = @intCast(3 * heads), .z = 1 }, .block = .{ .x = rope_threads } }, s, &a);
+     }
+ 
++    /// FP8 KV version: rotates q, optionally writes BF16 K/V to scratch (for prefill), and writes E4M3 K/V + scales to paged arena.
++    pub fn gqkvRopeKv8(k: *const Kernels, s: cuda.Stream, sg: dense.kernels.AttnSegs, gqkv: u64, inv: u64, pos: u64, q: u64, k_bf16: u64, v_bf16: u64, row_off: usize, rows: usize, heads: usize) !void {
++        if (rows == 0) return;
++        if (rows > std.math.maxInt(c_int) or 3 * heads > 65535) return error.RowShape;
++        var a: cuda.Args = .{};
++        a.add(sg);
++        for ([_]u64{ gqkv, inv, pos, q, k_bf16, v_bf16 }) |v| a.add(v);
++        a.add(int(row_off));
++        a.add(int(heads));
++        try cuda.launch.launch(k.rope_kv8_fn, .{ .grid = .{ .x = @intCast(rows), .y = @intCast(3 * heads), .z = 1 }, .block = .{ .x = mha_threads } }, s, &a);
++    }
++
+     /// y = bf16(bf16(sigmoid(gqkv[row, 0..d])) * y) in place, gqkv [rows, 4*d], y [rows, d].
+     pub fn gateStrided(k: *const Kernels, s: cuda.Stream, gqkv: u64, y: u64, rows: usize, d: usize) !void {
+         const grid = try rowGrid(rows, d) orelse return;
+@@ -128,21 +213,17 @@ pub const Kernels = struct {
+         try cuda.launch.launch(k.gate_strided_fn, .{ .grid = grid, .block = .{ .x = row_threads } }, s, &a);
+     }
+ 
+-    /// MHA (G = 1, HD = 128) decode attention over paged KV, fused with the sigmoid output gate from gqkv.
+-    pub fn mhaAttendGate(k: *const Kernels, s: cuda.Stream, sg: dense.kernels.AttnSegs, q: u64, po: u64, pm: u64, pl: u64, gqkv: u64, out: u64, row_off: usize, rows: usize, heads: usize, nch: usize, z: usize) !void {
++    /// Single-kernel sub-chunked MHA (G = 1, HD = 128) decode attention over paged BF16 or FP8 KV + fused sigmoid gate.
++    pub fn mhaAttendGate(k: *const Kernels, s: cuda.Stream, kv8: bool, sg: dense.kernels.AttnSegs, q: u64, po: u64, pm: u64, pl: u64, done: u64, gqkv: u64, out: u64, row_off: usize, rows: usize, heads: usize, nch: usize, z: usize) !void {
+         if (rows == 0) return;
+         const scale: f32 = 1.0 / @sqrt(@as(f32, 128.0));
+         var a: cuda.Args = .{};
+         a.add(sg);
+-        for ([_]u64{ q, po, pm, pl }) |v| a.add(v);
+-        for ([_]usize{ heads, dense.pages.page_rows, nch }) |v| a.add(int(v));
++        for ([_]u64{ q, po, pm, pl, done, gqkv, out }) |v| a.add(v);
++        for ([_]usize{ row_off, heads, nch }) |v| a.add(int(v));
+         a.add(scale);
+-        try cuda.launch.launch(k.mha_chunk_fn, .{ .grid = .{ .x = @intCast(rows), .y = @intCast(heads), .z = @intCast(z) }, .block = .{ .x = mha_threads } }, s, &a);
+-        var b: cuda.Args = .{};
+-        b.add(sg);
+-        for ([_]u64{ po, pm, pl, gqkv, out }) |v| b.add(v);
+-        for ([_]usize{ row_off, heads, dense.pages.page_rows, nch }) |v| b.add(int(v));
+-        try cuda.launch.launch(k.mha_merge_gate_fn, .{ .grid = .{ .x = @intCast(rows), .y = @intCast(heads), .z = 1 }, .block = .{ .x = mha_threads } }, s, &b);
++        const f = if (kv8) k.mha_fp8_fn else k.mha_bf16_fn;
++        try cuda.launch.launch(f, .{ .grid = .{ .x = @intCast(rows), .y = @intCast(heads), .z = @intCast(z) }, .block = .{ .x = mha_threads } }, s, &a);
+     }
+ };
+ 
+diff --git a/zig/src/families/hrm_text/cuda_recipe.zig b/zig/src/families/hrm_text/cuda_recipe.zig
+index f814e83..77519a0 100644
+--- a/zig/src/families/hrm_text/cuda_recipe.zig
++++ b/zig/src/families/hrm_text/cuda_recipe.zig
+@@ -2,8 +2,9 @@
+ //! own cache slot i, so a token's 128 layer applications page like a 128-layer decoder's.
+ //!
+ //! Scratch use per layer (pass.zig's buffers): x.wide holds gate|q|k|v (with gate read in-place across attention),
+-//! then gate|up (skipped when NVFP4 prompts take fused SwiGLU); x.y holds the gated attention out, then the SwiGLU
+-//! rows. The recurrent states z_L and z_H live in the weights' own row buffers.
++//! then gate|up (skipped when NVFP4 takes fused SwiGLU); x.y holds the gated attention out, then the SwiGLU rows.
++//! When --kv-cache fp8 is active, x.kv holds contiguous BF16 K|V during PrefixLM prefill while paged FP8 K|V + scales
++//! are populated for decode. The recurrent states z_L and z_H live in the weights' own row buffers.
+ const std = @import("std");
+ const cuda = @import("cuda");
+ const dense = @import("cuda_dense");
+@@ -21,6 +22,8 @@ pub const formats: []const []const u8 = &.{ "bf16", "modelopt-nvfp4" };
+ pub const default_context: i64 = 8192;
+ /// Thinking is off in the release's chat template: replies are content.
+ pub const reasoning = false;
++/// Opt in to --kv-cache fp8 in cuda_dense.Native(Recipe).Options.
++pub const supports_kv8 = true;
+ /// A PrefixLM prompt runs whole: the engine's prompt chunk is the longest window served.
+ pub const prompt_rows: u32 = cfg.max_context;
+ 
+@@ -67,6 +70,17 @@ pub fn embed(p: P) !void {
+     try p.own.embed(p.s, p.m.s.ids, p.w.embed, p.m.s.h, p.rows, p.g.hidden, p.w.config.embed_scale);
+ }
+ 
++fn useDecodeGemv(p: P, w: cuda.qmmf.Weight) bool {
++    return !p.prompt and p.taps == null and p.own.use_gemv and w.mode == .fp4 and w.k % 64 == 0 and w.n % 64 == 0;
++}
++
++fn projectLayer(p: P, w: cuda.qmmf.Weight, x: u64, out: u64) !void {
++    if (useDecodeGemv(p, w)) {
++        return p.own.fp4Gemv(p.s, x, w, out, p.rows);
++    }
++    try p.project(w, x, out);
++}
++
+ /// Layer application i. At a stack call's first layer the previous call ends (its last residual and its final
+ /// norm, kept as the state it updates) and the call's input is formed: z_L_init + z_H for the first, else the new
+ /// state plus the other one. Then one layer: weightless RMS, gate|q|k|v, RoPE, attention over slot i, sigmoid gate,
+@@ -86,28 +100,33 @@ pub fn layer(p: P, i: usize) !void {
+         }
+     } else try p.own.addRms(p.s, x.h, x.r, x.x, p.rows, d, p.g.eps);
+     const l = p.w.layer(if (c.isHigh(call)) .high else .low, j);
+-    try p.project(l.gqkv, x.x, x.wide);
++    try projectLayer(p, l.gqkv, x.x, x.wide);
+     try tapped(p, "gqkv", i, x.x, d, x.wide, p.g.acc);
+     try ropeAttendGate(p, i, c.heads);
+-    try p.project(l.o, x.y, x.r);
++    try projectLayer(p, l.o, x.y, x.r);
+     try tapped(p, "o", i, x.y, c.width(), x.r, d);
+     try p.own.addRms(p.s, x.h, x.r, x.x, p.rows, d, p.g.eps);
+-    if (!try p.projectSwiGlu(l.gate_up, x.x, x.y)) {
++    if (useDecodeGemv(p, l.gate_up) and l.gate_up.n % 128 == 0) {
++        try p.own.fp4SwiGlu(p.s, x.x, l.gate_up, x.y, p.rows);
++    } else if (!try p.projectSwiGlu(l.gate_up, x.x, x.y)) {
+         try p.project(l.gate_up, x.x, x.wide);
+         try p.own.siluMul(p.s, x.wide, x.y, p.rows, p.g.mid);
+     }
+-    try p.project(l.down, x.y, x.r);
++    try projectLayer(p, l.down, x.y, x.r);
+     try tapped(p, "down", i, x.y, p.g.mid, x.r, d);
+ }
+ 
+-/// Fused gate|q|k|v RoPE + paged KV write, attention over layer slot `i`, and sigmoid output gate (gate read in-place
+-/// from x.wide): prompt takes PrefixLM attention + strided gate, decode takes MHA attention with fused gate epilogue.
++/// Fused gate|q|k|v RoPE + paged BF16/FP8 KV write, attention over layer slot `i`, and sigmoid output gate (gate read
++/// in-place from x.wide): prompt takes PrefixLM attention + strided gate (over contiguous BF16 scratch when kv8=true),
++/// decode takes single-kernel sub-chunked MHA attention with fused gate epilogue.
+ fn ropeAttendGate(p: P, layer_idx: usize, heads: usize) !void {
+     const m = p.m;
+     const x = m.s;
+     const kc = m.cache(layer_idx, false);
+     const vc = m.cache(layer_idx, true);
+     const qw = p.g.qWidth();
++    const k_bf16: u64 = if (p.prompt and m.kv8) x.kv else 0;
++    const v_bf16: u64 = if (p.prompt and m.kv8) x.kv + p.rows * p.g.kvWidth() * 2 else 0;
+     var row0: usize = 0;
+     var at: usize = 0;
+     while (at < p.chains.len) : (at += dense.kernels.max_segs) {
+@@ -122,16 +141,24 @@ fn ropeAttendGate(p: P, layer_idx: usize, heads: usize) !void {
+             sg.row0[j] = @intCast(rows);
+             rows += ch.tokens.len;
+         }
+-        sg.ps = @intCast(m.pageElems());
++        sg.ps = @intCast(if (m.kv8) m.pageBytes() else m.pageElems());
+         sg.n = @intCast(group.len);
+-        try p.own.gqkvRopeKv(p.s, sg, x.wide, m.inv, x.pos, x.q, row0, rows, heads);
++        if (m.kv8) {
++            try p.own.gqkvRopeKv8(p.s, sg, x.wide, m.inv, x.pos, x.q, k_bf16, v_bf16, row0, rows, heads);
++        } else {
++            try p.own.gqkvRopeKv(p.s, sg, x.wide, m.inv, x.pos, x.q, row0, rows, heads);
++        }
+         if (!p.prompt) {
+-            try p.own.mhaAttendGate(p.s, sg, x.q + row0 * qw * 2, x.po, x.pm, x.pl, x.wide, x.y, row0, rows, heads, m.chunks(), m.chunkBlocks());
++            try p.own.mhaAttendGate(p.s, m.kv8, sg, x.q + row0 * qw * 2, x.po, x.pm, x.pl, x.attn_done, x.wide, x.y, row0, rows, heads, m.subChunks(), m.subChunkBlocks());
+         }
+         row0 += rows;
+     }
+     if (p.prompt) {
+-        try p.attendPromptOnly(layer_idx, x.q, x.y);
++        if (m.kv8) {
++            try p.attendPromptContig(x.q, k_bf16, v_bf16, x.y);
++        } else {
++            try p.attendPromptOnly(layer_idx, x.q, x.y);
++        }
+         try p.own.gateStrided(p.s, x.wide, x.y, p.rows, qw);
+     }
+ }
+@@ -172,8 +199,9 @@ test "Mimir v1.8's geometry: 128 layer slots of 12 heads x 128, PrefixLM prompts
+     const shape = try dense.recipe.attentionShape(g);
+     try std.testing.expect(shape.hpc == 1 and shape.grid_y == 12 and shape.rows == 128);
+     try std.testing.expect(std.mem.indexOf(u8, shape.pattn, "pattn_prefix_kernel") != null);
+-    // a token's keys and values over 128 slots: 768 KiB; a 512-row page 384 MiB
++    // a token's keys and values over 128 slots: 768 KiB in BF16 (384 MiB/page), 396 KiB in FP8 (198 MiB/page)
+     try std.testing.expectEqual(@as(u64, 128 * 2 * 512 * 1536 * 2), dense.pages.pageBytes(g));
++    try std.testing.expectEqual(@as(u64, 128 * 2 * 512 * (1536 + 12 * 4)), dense.pages.pageBytesFor(g, true));
+ }
+ 
+ test "HRM-Text rope: the engine's float32 inverse frequencies are Transformers' at theta 1e4, head dim 128" {
+diff --git a/zig/src/families/hrm_text/cuda_weights.zig b/zig/src/families/hrm_text/cuda_weights.zig
+index 57ee02b..c119125 100644
+--- a/zig/src/families/hrm_text/cuda_weights.zig
++++ b/zig/src/families/hrm_text/cuda_weights.zig
+@@ -62,18 +62,25 @@ fn shapes(c: cfg.Config) [4]Shape {
+ }
+ const parts = [_][]const u8{ "attn.gqkv_proj", "attn.o_proj", "mlp.gate_up_proj", "mlp.down_proj" };
+ 
+-/// A projection's device bytes: NVFP4 words and scale tiles over padded rows, or padded bf16 rows.
+-fn projBytes(s: Shape, nvfp4: bool) u64 {
++/// A projection's device bytes: NVFP4 words and scale tiles, per-tensor FP8 codes, or padded bf16 rows.
++pub const ProjFormat = enum { bf16, fp8, nvfp4 };
++
++fn projBytes(s: Shape, fmt: ProjFormat) u64 {
+     const npad = cuda.modelopt.padded(s.n);
+-    return if (nvfp4) npad * s.k / 2 + npad * s.k / 16 else npad * s.k * 2;
++    return switch (fmt) {
++        .nvfp4 => npad * s.k / 2 + npad * s.k / 16,
++        .fp8 => npad * s.k,
++        .bf16 => npad * s.k * 2,
++    };
+ }
+ 
+ /// The device bytes `load` allocates for `c`, with `prompt_rows` rows of states: what the host admits before it.
+-pub fn deviceBytes(c: cfg.Config, prompt_rows: usize, head_nvfp4: bool) u64 {
++pub fn deviceBytes(c: cfg.Config, prompt_rows: usize, head_fmt: ProjFormat) u64 {
+     var total: u64 = 0;
+-    for (shapes(c)) |s| total += 2 * c.per_stack * projBytes(s, c.nvfp4);
++    const stack_fmt: ProjFormat = if (c.nvfp4) .nvfp4 else .bf16;
++    for (shapes(c)) |s| total += 2 * c.per_stack * projBytes(s, stack_fmt);
+     total += c.vocab * c.hidden * 2; // the embedding, as stored
+-    total += projBytes(.{ .n = c.vocab, .k = c.hidden }, head_nvfp4);
++    total += projBytes(.{ .n = c.vocab, .k = c.hidden }, head_fmt);
+     total += 2 * c.hidden * 2; // z_L_init and the ones
+     total += 2 * prompt_rows * c.hidden * 2; // z_L and z_H
+     return total;
+@@ -122,6 +129,21 @@ const Loader = struct {
+             l.w.packed4 += 1;
+             return cuda.nvfp4.weight(words.ptr, tiles.ptr, global, s.n, s.k);
+         }
++        if (t.dtype == .f8_e4m3) {
++            if (s.k % 64 != 0) return error.HrmShape;
++            const codes = try l.ck.expect(wname, .f8_e4m3, &.{ s.n, s.k });
++            const sc = try l.ck.get(try std.fmt.bufPrint(&buf[1], "{s}.weight_scale", .{base}));
++            if (sc.dtype != .f32 or sc.bytes.len != 4) return error.HrmShape;
++            const scale: f32 = @bitCast(std.mem.readInt(u32, sc.bytes[0..4], .little));
++            if (!(scale > 0) or !std.math.isFinite(scale)) return error.HrmShape;
++            const input = try std.fmt.bufPrint(&buf[2], "{s}.input_scale", .{base});
++            if (l.ck.has(input)) try l.ck.skip(input);
++            try l.stage.upload(0, codes.bytes);
++            const b = try l.w.alloc(l.d, cuda.modelopt.padded(s.n) * s.k);
++            try l.pack.fp8Lane(l.s, l.stage.ptr, b.ptr, s.n, s.k);
++            try l.s.synchronize();
++            return cuda.modelopt.fp8Weight(b.ptr, scale, s.n, s.k);
++        }
+         const b16 = try l.ck.expect(wname, .bf16, &.{ s.n, s.k });
+         try l.stage.upload(0, b16.bytes);
+         const b = try l.w.alloc(l.d, cuda.modelopt.padded(s.n) * s.k * 2);
+@@ -177,7 +199,7 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, s: cuda.S
+     w.z_low = (try w.alloc(d, prompt_rows * h * 2)).ptr;
+     w.z_high = (try w.alloc(d, prompt_rows * h * 2)).ptr;
+     try s.synchronize();
+-    std.log.info("HRM-Text: {d} x {d} layers ({d} calls, {d} cache slots), {d} projections NVFP4, the rest bf16", .{ 2, c.per_stack, c.calls(), c.slots(), w.packed4 });
++    std.log.info("HRM-Text: {d} x {d} layers ({d} calls, {d} cache slots), {d} projections NVFP4, head {s}", .{ 2, c.per_stack, c.calls(), c.slots(), w.packed4, @tagName(w.head.mode) });
+     return w;
+ }
+ 
+@@ -189,18 +211,20 @@ pub fn bytesOf(a: std.mem.Allocator, io: std.Io, dir: []const u8, prompt_rows: u
+     const head = try ck.get("lm_head.weight");
+     const layer = try ck.get("model.L_module.layers.0.attn.gqkv_proj.weight");
+     c.nvfp4 = layer.dtype == .u8;
+-    return deviceBytes(c, prompt_rows, head.dtype == .u8);
++    const head_fmt: ProjFormat = if (head.dtype == .u8) .nvfp4 else if (head.dtype == .f8_e4m3) .fp8 else .bf16;
++    return deviceBytes(c, prompt_rows, head_fmt);
+ }
+ 
+-test "HRM-Text device bytes: Mimir v1.8 in bf16 and as the NVFP4 export with a bf16 head" {
++test "HRM-Text device bytes: Mimir v1.8 in bf16 and as the NVFP4 export with bf16 or fp8 head" {
+     const c = try cfg.parse(std.testing.allocator, @embedFile("fixtures/config.json"));
+     // per layer bf16: (6144 + 1536 + 8192) x 1536 + 1536 x 4096 = 30.7M values; 32 layers
+     const layer_bf16: u64 = (6144 * 1536 + 1536 * 1536 + 8192 * 1536 + 1536 * 4096) * 2;
+     const table: u64 = 262144 * 1536 * 2;
+     const tail: u64 = 2 * 1536 * 2 + 2 * 8192 * 1536 * 2;
+-    try std.testing.expectEqual(32 * layer_bf16 + 2 * table + tail, deviceBytes(c, 8192, false));
++    try std.testing.expectEqual(32 * layer_bf16 + 2 * table + tail, deviceBytes(c, 8192, .bf16));
+     var q = c;
+     q.nvfp4 = true;
+     const layer4: u64 = (6144 * 1536 + 1536 * 1536 + 8192 * 1536 + 1536 * 4096) * 9 / 16; // codes + e4m3 a 16
+-    try std.testing.expectEqual(32 * layer4 + 2 * table + tail, deviceBytes(q, 8192, false));
++    try std.testing.expectEqual(32 * layer4 + 2 * table + tail, deviceBytes(q, 8192, .bf16));
++    try std.testing.expectEqual(32 * layer4 + table + table / 2 + tail, deviceBytes(q, 8192, .fp8));
+ }

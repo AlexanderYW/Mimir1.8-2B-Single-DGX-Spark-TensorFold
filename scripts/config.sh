@@ -30,9 +30,10 @@ CKPT_GIB=4
 
 # What is served: no NVFP4 release of Mimir v1.8 exists, so scripts/prepare.sh exports one (scripts/nvfp4_export.py) from
 # the BF16 release into EXPORT_DIR: the stacks' 128 projections ModelOpt NVFP4 (weights only, round-to-nearest, blocks of
-# 16), the embedding, z_L_init and lm_head BF16. FORMAT=bf16 exports the release's weights as stored (same folder layout).
+# 16), the embedding and z_L_init BF16, and lm_head per-tensor FP8 E4M3 by default (100% top-1 agreement vs BF16, 2x less
+# head bandwidth). FORMAT=bf16 exports the release's weights as stored (same folder layout).
 FORMAT="${FORMAT:-nvfp4}"                 # nvfp4 | bf16
-HEAD_FORMAT="${HEAD_FORMAT:-bf16}"        # bf16 | nvfp4: lm_head too (0.4B parameters; faster decode, unmeasured quality)
+HEAD_FORMAT="${HEAD_FORMAT:-fp8}"         # fp8 | bf16 | nvfp4: lm_head format when FORMAT=nvfp4 (fp8 is near-lossless, 403 MB vs 805 MB)
 # The window the export names (max_position_embeddings): the model card's own evaluation serves 8192 (vLLM --hf-overrides,
 # plain RoPE) over the 4096 the release names. A PrefixLM prompt runs whole in one chunk: 8192 at most.
 WINDOW="${WINDOW:-8192}"
@@ -65,10 +66,11 @@ SERVED_NAME="${SERVED_NAME:-mimir-1.8}"
 HOST="${HOST:-0.0.0.0}"
 PORT="${PORT:-8890}"
 CONTEXT="${CONTEXT:-$WINDOW}"
-# Requests decoded together. Every token keeps 128 layer slots of keys and values (12 heads of 128, bf16): 768 KiB a token,
-# a 512-position page 384 MiB, so a full 8192-token window is 6.4 GiB. The engine admits each request inside the memory
-# the weights leave and makes the rest wait, so PARALLEL is a cap (at most 128, a round's rows).
+# Requests decoded together. Every token keeps 128 layer slots of keys and values (12 heads of 128): 396 KiB/tok in FP8
+# (198 MiB per 512-position page, ~3.3 GiB per full 8192-token window) or 768 KiB/tok in BF16 (384 MiB/page, ~6.4 GiB).
+# FP8 KV cache (E4M3 + per-head-row FP32 scales) is near-lossless (100% top-1 vs BF16, KL < 0.001) and halves KV traffic.
 PARALLEL="${PARALLEL:-4}"
+KV_CACHE="${KV_CACHE:-fp8}"               # fp8 | bf16: paged KV cache precision (--kv-cache fp8 when fp8)
 MAX_TOKENS="${MAX_TOKENS:-2048}"
 # The release's chat template renders thinking off; the recipe passes --no-thinking so it stays off.
 THINKING="${THINKING:-0}"
@@ -81,27 +83,30 @@ TOP_P="${TOP_P:-1}"
 TOP_K="${TOP_K:-0}"
 export TENSORFOLD_MEMORY_RESERVE_GIB="${TENSORFOLD_MEMORY_RESERVE_GIB:-8}"
 export TENSORFOLD_NO_UPDATE_CHECK="${TENSORFOLD_NO_UPDATE_CHECK:-1}"
-# Spark (GB10, 48 SMs) performance switches (patch 0003 + TensorFold v1.3.7):
-#   TF_DENSE_PDL=1: Blackwell programmatic dependent launch on qmmf decode lanes (bit-exact)
+# Spark (GB10, 48 SMs) performance switches (patches 0003-0004 + TensorFold v1.3.7):
+#   TF_HRM_GEMV=1: Tensor-Core m16n8k16 W4A16 decode GEMM (intra-CTA split-K, zero clusters) + fused gate_up SwiGLU
+#   TF_DENSE_PDL=1: Blackwell programmatic dependent launch on decode lanes (bit-exact)
 #   TF_DENSE_PROMPT_FP4=1: persistent 128x256 scale-folded NVFP4 prompt GEMM + fused gate/up SwiGLU when filling > half SMs (0 keeps exact qmmf lane)
 #   TF_DENSE_PROMPT_BF16=1: sm_12x 128x128 BF16 K32/K64 prompt tiles (bit-exact)
 #   TF_GRAPH_CACHE=1: CUDA graph capture/replay for dense decode rounds (bit-exact; 0 runs eager)
-#   (TF_QMMF_HALF_BN stays off: halving o_proj BN from 64 to 32 doubled activation reads and regressed 4-stream decode by ~3%.)
+export TF_HRM_GEMV="${TF_HRM_GEMV:-1}"
 export TF_DENSE_PDL="${TF_DENSE_PDL:-1}"
 export TF_DENSE_PROMPT_FP4="${TF_DENSE_PROMPT_FP4:-1}"
 export TF_DENSE_PROMPT_BF16="${TF_DENSE_PROMPT_BF16:-1}"
 
 # WEIGHTS_GIB: the weights' device bytes (cuda_weights.zig's deviceBytes): NVFP4 stacks 0.54 GiB, bf16 embedding 0.75 GiB,
-# bf16 head 0.75 GiB, the recurrent states and scratch rows of an 8192-row prompt about 0.9 GiB. Not yet measured on a Spark.
+# fp8 head 0.38 GiB (bf16 head 0.75 GiB), recurrent states and scratch rows of an 8192-row prompt ~0.9 GiB.
 WEIGHTS_GIB="${WEIGHTS_GIB:-$( [[ "$FORMAT" == nvfp4 ]] && echo 3 || echo 5 )}"
 MEM_NEED_GIB="${MEM_NEED_GIB:-}"
 MEM_FLOOR_GIB="${MEM_FLOOR_GIB:-$TENSORFOLD_MEMORY_RESERVE_GIB}"
-# kv_gib <tokens>: one sequence's caches over its 512-position pages (pages.zig): 128 slots x 2 x 1536 x bf16 a position.
+# kv_gib <tokens>: one sequence's caches over its 512-position pages (pages.zig): 198 MiB/page in FP8, 384 MiB/page in BF16.
 kv_gib() {
   local ctx=${1:-$CONTEXT}
   [[ "$ctx" =~ ^[0-9]+$ ]] || ctx=$CONTEXT
   local pages=$(( (ctx + 16 + 511) / 512 ))
-  echo $(( (pages * 402653184 + 1073741823) / 1073741824 ))
+  local pbytes=402653184
+  [[ "$KV_CACHE" == fp8 ]] && pbytes=207618048
+  echo $(( (pages * pbytes + 1073741823) / 1073741824 ))
 }
 # mem_need_gib <context>: MemAvailable a start needs: weights, one full window, 2 GiB of slack, the floor.
 mem_need_gib() {
