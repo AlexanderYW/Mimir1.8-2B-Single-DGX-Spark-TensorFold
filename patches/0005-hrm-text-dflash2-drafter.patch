@@ -1,0 +1,1447 @@
+diff --git a/zig/kernels/cuda/hrm_text.cu b/zig/kernels/cuda/hrm_text.cu
+index 6387b2b..5400327 100644
+--- a/zig/kernels/cuda/hrm_text.cu
++++ b/zig/kernels/cuda/hrm_text.cu
+@@ -999,3 +999,215 @@ __device__ __forceinline__ void fp4_swiglu_body(const __nv_bfloat16* __restrict_
+ TF_HRM_GEMV_INST(8, true)
+ TF_HRM_GEMV_INST(16, false)
+ #undef TF_HRM_GEMV_INST
++
++// =====================================================================================================================
++// DFlash2 drafter kernels (DFM-Mimir v1.8): exact target tap capture, block embed, two-tap grouped dynamic causal
++// convolutions, separate-buffer SwiGLU, block-tail take, BF16 top-16 extraction, and pairwise path selector walk.
++// =====================================================================================================================
++
++// Grid (rows, ceil(D / 256)), 256 threads: capture HrmTextDecoderLayer output bf16(H + R) (or H when R == nullptr, for
++// HF tie_last_hidden_states final_norm output) into taps [rows, ntaps, D] at slot `tap_idx`.
++extern "C" __global__ void __launch_bounds__(256)
++    tf_hrm_tap_add(const __nv_bfloat16* __restrict__ H, const __nv_bfloat16* __restrict__ R,
++                   __nv_bfloat16* __restrict__ DST, int D, int ntaps, int tap_idx) {
++    const int64_t r = blockIdx.x;
++    const int c = blockIdx.y * 256 + threadIdx.x;
++    if (c >= D) return;
++    const __nv_bfloat16 out =
++        R != nullptr ? __float2bfloat16_rn(__fadd_rn(bf(H[r * D + c]), bf(R[r * D + c]))) : H[r * D + c];
++    DST[(r * ntaps + tap_idx) * D + c] = out;
++}
++
++// Grid (S * B, ceil(D / 256)), 256 threads: block row 0 = bf16(E[anc[s]] * scale), rows 1..B-1 = mask_emb.
++extern "C" __global__ void __launch_bounds__(256)
++    tf_hrm_df2_embed(const int* __restrict__ ANC, const __nv_bfloat16* __restrict__ E,
++                     const __nv_bfloat16* __restrict__ MASK, __nv_bfloat16* __restrict__ OUT, int B, int D,
++                     float scale) {
++    const int64_t r = blockIdx.x;
++    const int c = blockIdx.y * 256 + threadIdx.x;
++    if (c >= D) return;
++    const int s = static_cast<int>(r / B);
++    const int b = static_cast<int>(r % B);
++    if (b == 0) {
++        const int64_t id = ANC[s];
++        OUT[r * D + c] = __float2bfloat16_rn(__fmul_rn(bf(E[id * D + c]), scale));
++    } else {
++        OUT[r * D + c] = MASK[c];
++    }
++}
++
++// Grid (rows), 256 threads: GroupedDynamicCausalConv.prepare (side 0):
++// out[r, c] = bf16(sum_{t=0..min(KT-1, b)} (bf(base[t, c]) + bf(dyn[r, 0, t, c / gs])) * bf(h[r - t, c])).
++extern "C" __global__ void __launch_bounds__(256)
++    tf_hrm_df2_conv_prep(const __nv_bfloat16* __restrict__ H, const __nv_bfloat16* __restrict__ DYN,
++                         const __nv_bfloat16* __restrict__ BASE, __nv_bfloat16* __restrict__ OUT, int B, int D, int KT,
++                         int gs) {
++    const int r = blockIdx.x;
++    const int b = r % B;
++    const int G = D / gs;
++    const __nv_bfloat16* dr = DYN + static_cast<int64_t>(r) * 2 * KT * G;
++    for (int c = threadIdx.x; c < D; c += 256) {
++        float acc = 0.f;
++        const int g = c / gs;
++        for (int t = 0; t < KT && t <= b; ++t) {
++            const float w = __fadd_rn(bf(BASE[t * D + c]), bf(dr[t * G + g]));
++            acc = __fmaf_rn(w, bf(H[static_cast<int64_t>(r - t) * D + c]), acc);
++        }
++        OUT[static_cast<int64_t>(r) * D + c] = __float2bfloat16_rn(acc);
++    }
++}
++
++// Grid (rows), 256 threads: GroupedDynamicCausalConv.finish (side 1) into residual RES in place:
++// res[r, c] = bf16(bf(res[r, c]) + sum_{t=0..min(KT-1, b)} (bf(base[1, t, c]) + bf(dyn[r, 1, t, c / gs])) * bf(y[r - t, c])).
++extern "C" __global__ void __launch_bounds__(256)
++    tf_hrm_df2_conv_finish(__nv_bfloat16* __restrict__ RES, const __nv_bfloat16* __restrict__ Y,
++                           const __nv_bfloat16* __restrict__ DYN, const __nv_bfloat16* __restrict__ BASE, int B, int D,
++                           int KT, int gs) {
++    const int r = blockIdx.x;
++    const int b = r % B;
++    const int G = D / gs;
++    const __nv_bfloat16* dr = DYN + static_cast<int64_t>(r) * 2 * KT * G + KT * G;
++    const __nv_bfloat16* base1 = BASE + KT * D;
++    for (int c = threadIdx.x; c < D; c += 256) {
++        float acc = bf(RES[static_cast<int64_t>(r) * D + c]);
++        const int g = c / gs;
++        for (int t = 0; t < KT && t <= b; ++t) {
++            const float w = __fadd_rn(bf(base1[t * D + c]), bf(dr[t * G + g]));
++            acc = __fmaf_rn(w, bf(Y[static_cast<int64_t>(r - t) * D + c]), acc);
++        }
++        RES[static_cast<int64_t>(r) * D + c] = __float2bfloat16_rn(acc);
++    }
++}
++
++// Grid (ceil(n / 256)), 256 threads: out[i] = bf16(bf16(silu(gate[i])) * up[i]).
++extern "C" __global__ void __launch_bounds__(256)
++    tf_hrm_df2_silu_mul(const __nv_bfloat16* __restrict__ GATE, const __nv_bfloat16* __restrict__ UP,
++                        __nv_bfloat16* __restrict__ OUT, int64_t n) {
++    const int64_t i = static_cast<int64_t>(blockIdx.x) * 256 + threadIdx.x;
++    if (i >= n) return;
++    const float g = bf(GATE[i]);
++    const float s = bfr(g / (1.f + expf(-g)));
++    OUT[i] = __float2bfloat16_rn(__fmul_rn(s, bf(UP[i])));
++}
++
++// Grid (S * (B - 1), ceil(D / 256)), 256 threads: take rows b = 1..B-1 of each block.
++extern "C" __global__ void __launch_bounds__(256)
++    tf_hrm_df2_take(const __nv_bfloat16* __restrict__ SRC, __nv_bfloat16* __restrict__ DST, int B, int D) {
++    const int64_t row = blockIdx.x;
++    const int c = blockIdx.y * 256 + threadIdx.x;
++    if (c >= D) return;
++    const int64_t s = row / (B - 1);
++    const int64_t b = row % (B - 1) + 1;
++    DST[row * D + c] = SRC[(s * B + b) * D + c];
++}
++
++namespace tf_hrm_df2 {
++constexpr int TOPK = 16;
++
++__device__ __forceinline__ bool beats(float va, int ia, float vb, int ib) {
++    return va > vb || (va == vb && ia < ib);
++}
++
++__device__ __forceinline__ float warp_sum(float v) {
++#pragma unroll
++    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
++    return v;
++}
++}  // namespace tf_hrm_df2
++
++// Grid (n1), 256 threads: top-16 BF16 logits per row -> OUT_VALS [n1, 16] f32, OUT_IDS [n1, 16] i32.
++extern "C" __global__ void __launch_bounds__(256)
++    tf_hrm_df2_topk(const __nv_bfloat16* __restrict__ LOGITS, int V, float* __restrict__ OUT_VALS,
++                    int* __restrict__ OUT_IDS) {
++    using tf_hrm_df2::beats;
++    using tf_hrm_df2::TOPK;
++    __shared__ float hv[256];
++    __shared__ int hi[256];
++    __shared__ int ht[256];
++    const int r = blockIdx.x, t = threadIdx.x;
++    float v[TOPK];
++    int id[TOPK];
++#pragma unroll
++    for (int k = 0; k < TOPK; ++k) {
++        v[k] = -INFINITY;
++        id[k] = 0x7fffffff;
++    }
++    const __nv_bfloat16* row = LOGITS + static_cast<int64_t>(r) * V;
++    for (int c = t; c < V; c += 256) {
++        const float x = bf(row[c]);
++        if (x != x) continue;
++        if (!beats(x, c, v[TOPK - 1], id[TOPK - 1])) continue;
++        int k = TOPK - 1;
++        while (k > 0 && beats(x, c, v[k - 1], id[k - 1])) {
++            v[k] = v[k - 1];
++            id[k] = id[k - 1];
++            --k;
++        }
++        v[k] = x;
++        id[k] = c;
++    }
++    int ptr = 0;
++    for (int pick = 0; pick < TOPK; ++pick) {
++        hv[t] = ptr < TOPK ? v[ptr] : -INFINITY;
++        hi[t] = ptr < TOPK ? id[ptr] : 0x7fffffff;
++        ht[t] = t;
++        __syncthreads();
++        for (int o = 128; o > 0; o >>= 1) {
++            if (t < o && beats(hv[t + o], hi[t + o], hv[t], hi[t])) {
++                hv[t] = hv[t + o];
++                hi[t] = hi[t + o];
++                ht[t] = ht[t + o];
++            }
++            __syncthreads();
++        }
++        if (t == 0) {
++            OUT_VALS[static_cast<int64_t>(r) * TOPK + pick] = hv[0];
++            OUT_IDS[static_cast<int64_t>(r) * TOPK + pick] = hi[0] == 0x7fffffff ? -1 : hi[0];
++        }
++        const int won = ht[0];
++        __syncthreads();
++        if (t == won) ++ptr;
++    }
++}
++
++// Grid (S), 512 threads (16 warps): CandidateSelector greedy walk over top-16 unary candidates.
++// S_t(a, b) = U_t(b) + <PCB[a] * GATE[row], SCB[b]> -> OUT_TOKS [S, P] u32.
++extern "C" __global__ void __launch_bounds__(512)
++    tf_hrm_df2_walk(const float* __restrict__ TOP_VALS, const int* __restrict__ TOP_IDS,
++                    const __nv_bfloat16* __restrict__ GATE, int R, const __nv_bfloat16* __restrict__ PCB,
++                    const __nv_bfloat16* __restrict__ SCB, const int* __restrict__ ANC, int P,
++                    uint32_t* __restrict__ OUT_TOKS) {
++    using tf_hrm_df2::TOPK;
++    using tf_hrm_df2::warp_sum;
++    __shared__ float sc[TOPK];
++    __shared__ int cid[TOPK];
++    __shared__ int pred;
++    const int s = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
++    if (threadIdx.x == 0) pred = ANC[s];
++    __syncthreads();
++    for (int i = 0; i < P; ++i) {
++        const int row = s * P + i;
++        if (warp < TOPK) {
++            const int c = TOP_IDS[static_cast<int64_t>(row) * TOPK + warp];
++            if (lane == 0) cid[warp] = c;
++            const int a = pred;
++            const __nv_bfloat16* g = GATE + static_cast<int64_t>(row) * R;
++            float acc = 0.f;
++            for (int k = lane; c >= 0 && k < R; k += 32) {
++                const float pg = bf(PCB[static_cast<int64_t>(a) * R + k]) * bf(g[k]);
++                acc += pg * bf(SCB[static_cast<int64_t>(c) * R + k]);
++            }
++            acc = warp_sum(acc);
++            if (lane == 0) sc[warp] = c >= 0 ? TOP_VALS[static_cast<int64_t>(row) * TOPK + warp] + acc : -INFINITY;
++        }
++        __syncthreads();
++        if (threadIdx.x == 0) {
++            int best = 0;
++            for (int k = 1; k < TOPK; ++k)
++                if (sc[k] > sc[best]) best = k;
++            if (cid[best] >= 0) pred = cid[best];
++            OUT_TOKS[row] = static_cast<uint32_t>(pred);
++        }
++        __syncthreads();
++    }
++}
+diff --git a/zig/src/cuda_dense/backend.zig b/zig/src/cuda_dense/backend.zig
+index 6e59618..90152e9 100644
+--- a/zig/src/cuda_dense/backend.zig
++++ b/zig/src/cuda_dense/backend.zig
+@@ -36,6 +36,12 @@ pub const round_rows = mdl.round_rows;
+ /// The widest window a stream verifies: one-row steps and every wider window give a row the same bits.
+ pub const max_window = pages.window;
+ 
++const TapSpan = struct {
++    row: usize = 0,
++    start: u64 = 0,
++    rows: usize = 0,
++};
++
+ const Lane = struct {
+     slot: usize,
+     len: u64 = 0, // the cache length: positions [0, len) hold this stream's keys
+@@ -47,6 +53,7 @@ const Lane = struct {
+     fill: ?usize = null, // a prompt pass going a chunk at a time: where its next chunk starts
+     lease: kv.Lease = .{}, // the pages it holds and is promised
+     held: Held = .{}, // its images' rows in the slot's feature buffer
++    tap: TapSpan = .{}, // the last forward's tapped feature rows for this stream
+ };
+ 
+ pub fn Dense(comptime R: type) type {
+@@ -69,6 +76,7 @@ pub fn Dense(comptime R: type) type {
+         feat_bytes: usize, // one slot's: the request's image tokens at `hidden` bf16, 0 without a tower
+         graph_engine: gc.CudaEngine,
+         graphs: ?gc.Cache(GraphKey) = null,
++        tapped: bool = false,
+ 
+         /// The device bytes `init` allocates: the draws and a round's slots' last rows and rules.
+         pub fn openBytes(vocab: usize) usize {
+@@ -158,7 +166,46 @@ pub fn Dense(comptime R: type) type {
+             return .{ .ptr = x, .vtable = &vtable };
+         }
+ 
+-        const vtable: be.Backend.VTable = .{ .prefill = prefill, .prefill_step = prefillStep, .cancel_prefill = cancelPrefill, .first = first, .queue = queue, .read = read, .verify = verify, .keep = keep, .draft = draft, .release = release, .reports_fill = true };
++        const vtable: be.Backend.VTable = if (@hasDecl(R, "tapLayer"))
++            .{ .prefill = prefill, .prefill_step = prefillStep, .cancel_prefill = cancelPrefill, .first = first, .queue = queue, .read = read, .verify = verify, .keep = keep, .draft = draft, .release = release, .reports_fill = true, .prepare_features = prepareFeatures, .features = features, .prefill_features = prefillFeatures }
++        else
++            .{ .prefill = prefill, .prefill_step = prefillStep, .cancel_prefill = cancelPrefill, .first = first, .queue = queue, .read = read, .verify = verify, .keep = keep, .draft = draft, .release = release, .reports_fill = true };
++
++        fn prepareFeatures(ptr: *anyopaque, taps: []const u32) anyerror!void {
++            const x = self(ptr);
++            try x.m.setFeatureTaps(taps);
++            x.tapped = true;
++        }
++
++        fn tapsMatch(x: *const D, taps: []const u32) bool {
++            return x.tapped and std.mem.eql(u32, taps, x.m.feat_taps[0..x.m.feat_tap_count]);
++        }
++
++        fn featuresOf(x: *const D, t: TapSpan, start: u64, count: u32) !be.Features {
++            if (start < t.start or start + count > t.start + t.rows) return error.DenseTapOutOfRange;
++            const width = x.m.feat_tap_count * x.m.g.hidden * 2;
++            return .{ .buffer = x.m.feat_buf.?.ptr, .offset = (t.row + @as(usize, @intCast(start - t.start))) * width, .rows = count, .row_bytes = @intCast(width), .space = .device, .dtype = .bf16 };
++        }
++
++        fn features(ptr: *anyopaque, s: *Stream, taps: []const u32, start: u64, count: u32) anyerror!be.Features {
++            const x = self(ptr);
++            if (!x.tapsMatch(taps)) return error.DenseTapNotServed;
++            const l = x.lanes.getPtr(s) orelse return error.UnknownStream;
++            return x.featuresOf(l.tap, start, count);
++        }
++
++        fn prefillFeatures(ptr: *anyopaque, s: *Stream, taps: []const u32, sink: be.FeatureSink) anyerror!void {
++            const x = self(ptr);
++            if (!x.tapsMatch(taps)) return error.DenseTapNotServed;
++            const l = try x.opening(s);
++            errdefer x.dropLane(s);
++            while (true) {
++                const at = l.fill.?;
++                const done = try x.chunk(s, l);
++                try sink.take(sink.ptr, s, try x.featuresOf(l.tap, at, @intCast(l.tap.rows)), at);
++                if (done) break;
++            }
++        }
+ 
+         /// The round loop's facts: no draft head; host copies in windows up to 16 rows, streams sharing a forward.
+         pub fn facts(_: *const D) lanes.Model {
+@@ -200,10 +247,30 @@ pub fn Dense(comptime R: type) type {
+                 key.lens[i] = @intCast(ch.tokens.len);
+             }
+             var body: GraphBody = .{ .e = x.e, .chains = chains, .rows = rows, .head0 = head0, .heads = heads };
+-            const fp = gc.fingerprintOf(&.{ x.m.arena, x.m.table, x.m.s.h, x.m.s.logits });
++            const fbuf: u64 = if (x.m.feat_buf) |b| b.ptr else 0;
++            const fp = gc.fingerprintOf(&.{ x.m.arena, x.m.table, x.m.s.h, x.m.s.logits, fbuf, x.m.feat_tap_count });
+             _ = try x.graphs.?.run(key, x.e.s, fp, .{ .ctx = &body, .run = GraphBody.run });
+         }
+ 
++        /// Time target verify windows 1..out.len on slot 0 using page 0 (right after attach, before any stream opens).
++        pub fn timeWindows(x: *D, io: std.Io, out: []lanes.config.Cost) !void {
++            if (out.len == 0 or out.len > max_window or x.m.slots == 0 or x.pool == null) return;
++            try x.m.mapPages(x.e.s, 0, &.{0}, 0);
++            defer x.m.unmapPages(0);
++            const tokens: [max_window]u32 = @splat(2);
++            for (out, 1..) |*c, n| {
++                var best: f64 = std.math.inf(f64);
++                for (0..4) |i| {
++                    const t0 = std.Io.Clock.awake.now(io);
++                    try x.forward(&.{.{ .slot = 0, .p0 = 128, .tokens = tokens[0..n] }}, false, 0, n);
++                    try x.e.s.synchronize();
++                    const ms = @as(f64, @floatFromInt(t0.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds())) / 1e6;
++                    if (i > 0) best = @min(best, ms);
++                }
++                c.* = .{ .width = @intCast(n), .ms = best };
++            }
++        }
++
+         fn freeSlot(x: *const D) ?usize {
+             return std.mem.indexOfScalar(bool, x.free[0..x.m.slots], true);
+         }
+@@ -310,6 +377,7 @@ pub fn Dense(comptime R: type) type {
+             if (x.m.g.prefix_lm and end != p.len) return error.PrefixPastPromptRows;
+             const done = end == p.len;
+             try x.forward(&.{.{ .slot = l.slot, .p0 = at, .tokens = p[at..end], .images = l.held.intersect(at, end) }}, true, end - at - 1, @intFromBool(done));
++            l.tap = .{ .row = 0, .start = at, .rows = end - at };
+             if (done) try x.d.check(x.d.api.cuMemcpyDtoDAsync_v2(l.last, x.m.s.logits, x.m.g.vocab * 2, x.e.s.handle), "cuMemcpyDtoDAsync");
+             s.fill_at.store(@intCast(end), .monotonic);
+             l.fill = if (done) null else end;
+@@ -417,6 +485,7 @@ pub fn Dense(comptime R: type) type {
+                 const n = l.rows.items.len;
+                 @memcpy(o.sampled[0..n], got[at..][0..n]);
+                 @memcpy(o.drafts[0 .. n - 1], l.rows.items[1..]);
++                l.tap = .{ .row = at, .start = l.base, .rows = n };
+                 l.len = l.base + n; // a chain keeps every row unless rolled back
+                 at += n;
+             }
+diff --git a/zig/src/cuda_dense/model.zig b/zig/src/cuda_dense/model.zig
+index 3a6c25b..c043ec9 100644
+--- a/zig/src/cuda_dense/model.zig
++++ b/zig/src/cuda_dense/model.zig
+@@ -66,6 +66,10 @@ pub const Model = struct {
+     s: Scratch = undefined,
+     buffers: std.ArrayList(DeviceBuffer) = .empty,
+     planned: ?usize = null, // a plan: the bytes counted, nothing allocated
++    /// Optional drafter feature taps: packed [rows, feat_tap_count, hidden] bf16 written by recipes with tapLayer.
++    feat_taps: [8]u32 = @splat(0),
++    feat_tap_count: usize = 0,
++    feat_buf: ?DeviceBuffer = null,
+ 
+     pub fn perSlot(m: *const Model) usize {
+         return pages.perSlot(m.context);
+@@ -210,7 +214,20 @@ pub const Model = struct {
+         try put(m.d, s, dst, bytes);
+     }
+ 
++    pub fn setFeatureTaps(m: *Model, taps: []const u32) !void {
++        if (taps.len == 0 or taps.len > m.feat_taps.len) return error.DenseTapNotServed;
++        for (taps, 0..) |t, i| if (t >= m.g.layers or (i > 0 and t <= taps[i - 1])) return error.DenseTapNotServed;
++        if (m.feat_buf) |*b| b.free();
++        m.feat_buf = null;
++        m.feat_tap_count = 0;
++        m.feat_buf = try DeviceBuffer.alloc(m.d, scratchRows(m.g) * taps.len * m.g.hidden * 2);
++        @memcpy(m.feat_taps[0..taps.len], taps);
++        m.feat_tap_count = taps.len;
++    }
++
+     pub fn deinit(m: *Model) void {
++        if (m.feat_buf) |*b| b.free();
++        m.feat_buf = null;
+         for (m.buffers.items) |*b| b.free();
+         m.buffers.deinit(m.gpa);
+         m.gpa.free(m.ids);
+diff --git a/zig/src/cuda_dense/native.zig b/zig/src/cuda_dense/native.zig
+index ceca7df..c640a45 100644
+--- a/zig/src/cuda_dense/native.zig
++++ b/zig/src/cuda_dense/native.zig
+@@ -11,10 +11,61 @@ const backend = @import("backend.zig");
+ /// The refusals the engine words itself, for every recipe; a recipe's own come from its `explain`.
+ pub const engine_errors = [_]anyerror{ error.PastContext, error.NoFreeSlot, error.NoDraftHead, error.DenseTextOnly, error.StructuresUnsupported, error.NonFiniteLogits, error.CapturedKernels, error.ParallelPastRound, error.NoStreamFits, error.UnsupportedDenseHeadDim, error.UnsupportedDenseGroup, error.UnsupportedDensePrefix, error.PrefixPastPromptRows, error.DensePromptRows, error.DenseImageSpan, error.DenseServedWithoutVision, error.DenseTowerWidth };
+ 
+-/// The host decls for recipe `R`: text-only, or with its tower's vision decls (the host reads their presence).
++/// The host decls for recipe `R`: text-only (with optional drafter), or with its tower's vision decls.
+ pub fn Native(comptime R: type) type {
+     comptime recipe.check(R);
+-    return if (recipe.towerOf(R)) |T| WithTower(R, T) else TextOnly(R);
++    if (recipe.towerOf(R)) |T| return WithTower(R, T);
++    if (@hasDecl(R, "Drafter")) return TextWithDrafter(R);
++    return TextOnly(R);
++}
++
++/// A text-only recipe that also provides a drafter (e.g. HRM-Text's DFlash2): adds takes_drafter and openDrafter.
++fn TextWithDrafter(comptime R: type) type {
++    const C = Core(R);
++    const Base = TextOnly(R);
++    return struct {
++        pub const model_type = Base.model_type;
++        pub const formats = Base.formats;
++        pub const default_context = Base.default_context;
++        pub const max_segments = Base.max_segments;
++        pub const prompt_rows = Base.prompt_rows;
++        pub const window_rows = Base.window_rows;
++        pub const explains_open = Base.explains_open;
++        pub const takes_drafter = true;
++        pub const keeps_no_prompts = Base.keeps_no_prompts;
++        pub const reasoning = Base.reasoning;
++        pub const Room = Base.Room;
++        pub const Options = Base.Options;
++        pub const Loaded = Base.Loaded;
++        pub const open = Base.open;
++        pub const textWeightBytes = Base.textWeightBytes;
++        pub const attach = Base.attach;
++        pub const fits = Base.fits;
++        pub const ledgerPool = Base.ledgerPool;
++        pub const explain = Base.explain;
++
++        pub fn openDrafter(gpa: std.mem.Allocator, io: std.Io, p: *anyopaque, dir: []const u8, bits: u8) !struct {
++            drafter: lanes.drafter.Drafter,
++            ctx: *anyopaque,
++            close: *const fn (*anyopaque) void,
++            reserve: *const fn (*anyopaque, u32) anyerror!void,
++        } {
++            const own: *C.Owned = @ptrCast(@alignCast(p));
++            const r = try R.Drafter.open(gpa, io, &own.b, own.s, dir, bits);
++            return .{ .drafter = r.drafter, .ctx = r.ctx, .close = r.close, .reserve = r.reserve };
++        }
++
++        pub fn priceWindows(p: *anyopaque, io: std.Io, _: anytype, _: []const u8, facts: lanes.Model) !lanes.Model {
++            if (!facts.mtp or facts.window_costs.len > 0 or facts.drafts == 0) return facts;
++            const own: *C.Owned = @ptrCast(@alignCast(p));
++            const n = @min(backend.max_window, @as(usize, facts.drafts) + 1);
++            try own.b.timeWindows(io, own.window_costs[0..n]);
++            var out = facts;
++            out.window_costs = own.window_costs[0..n];
++            std.log.info("{s} verify window costs: 1 row {d:.2} ms .. {d} rows {d:.2} ms", .{ R.name, own.window_costs[0].ms, n, own.window_costs[n - 1].ms });
++            return out;
++        }
++    };
+ }
+ 
+ /// A text-only recipe: no vision decl or field, so the host refuses --vision by name.
+@@ -148,7 +199,7 @@ pub fn Core(comptime R: type) type {
+         /// The server's reading of the room left after the weights; null if unreadable.
+         const Room = struct { ctx: *anyopaque, read: *const fn (*anyopaque) ?u64 };
+ 
+-        pub const Owned = struct { gpa: std.mem.Allocator, s: cuda.Stream, w: R.Weights, v: Dense.Vision, k: kern.Kernels, own: R.Kernels, m: mdl.Model, b: Dense };
++        pub const Owned = struct { gpa: std.mem.Allocator, s: cuda.Stream, w: R.Weights, v: Dense.Vision, k: kern.Kernels, own: R.Kernels, m: mdl.Model, b: Dense, window_costs: [backend.max_window]lanes.config.Cost = undefined };
+ 
+         /// The checkpoint, the tower when `o` asks for it, the kernels, the scratch; one lane's image rows in the room.
+         fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: []const u8, kernels: ?[]const u8, o: anytype) !*Owned {
+diff --git a/zig/src/cuda_dense/pass.zig b/zig/src/cuda_dense/pass.zig
+index 924bbf8..911dd02 100644
+--- a/zig/src/cuda_dense/pass.zig
++++ b/zig/src/cuda_dense/pass.zig
+@@ -189,8 +189,24 @@ pub fn launch(comptime R: type, e: Engine(R), chains: []const Chain, rows: usize
+     const p: Pass(R) = .{ .m = m, .k = e.k, .own = e.own, .w = e.w, .s = e.s, .g = m.g, .chains = chains, .rows = rows, .prompt = prompt, .taps = e.taps };
+     try R.embed(&p);
+     try splice(m.d, e.s, m.s.h, m.g.hidden, chains);
+-    for (0..m.g.layers) |i| try R.layer(&p, i);
++    for (0..m.g.layers) |i| {
++        try R.layer(&p, i);
++        if (comptime @hasDecl(R, "tapLayer")) {
++            if (m.feat_tap_count > 0 and (!@hasDecl(R, "tapFinal") or i + 1 < m.g.layers)) {
++                if (std.mem.indexOfScalar(u32, m.feat_taps[0..m.feat_tap_count], @intCast(i))) |j| {
++                    try R.tapLayer(&p, j, m.feat_buf.?.ptr, m.feat_tap_count);
++                }
++            }
++        }
++    }
+     try R.final(&p);
++    if (comptime @hasDecl(R, "tapFinal")) {
++        if (m.feat_tap_count > 0) {
++            if (std.mem.indexOfScalar(u32, m.feat_taps[0..m.feat_tap_count], @intCast(m.g.layers - 1))) |j| {
++                try R.tapFinal(&p, j, m.feat_buf.?.ptr, m.feat_tap_count);
++            }
++        }
++    }
+     if (heads == 0) return;
+     const head: Weight = R.head(e.w);
+     const x = m.s.x + head0 * m.g.hidden * 2;
+diff --git a/zig/src/families/hrm_text/cuda.zig b/zig/src/families/hrm_text/cuda.zig
+index 8e59b44..4e7a92a 100644
+--- a/zig/src/families/hrm_text/cuda.zig
++++ b/zig/src/families/hrm_text/cuda.zig
+@@ -6,6 +6,7 @@ pub const config = @import("config.zig");
+ pub const recipe = @import("cuda_recipe.zig");
+ pub const weights = @import("cuda_weights.zig");
+ pub const kernels = @import("cuda_kernels.zig");
++pub const dflash2 = @import("cuda_dflash2.zig");
+ pub const native = dense.Native(recipe);
+ 
+ test {
+@@ -13,6 +14,7 @@ test {
+     _ = recipe;
+     _ = weights;
+     _ = kernels;
++    _ = dflash2;
+ }
+ 
+ test "HRM-Text on CUDA: no reasoning block, no prompt states, an 8192-row prompt step, its refusals worded" {
+diff --git a/zig/src/families/hrm_text/cuda_dflash2.zig b/zig/src/families/hrm_text/cuda_dflash2.zig
+new file mode 100644
+index 0000000..31a6993
+--- /dev/null
++++ b/zig/src/families/hrm_text/cuda_dflash2.zig
+@@ -0,0 +1,768 @@
++//! DFlash2 block-diffusion drafter for HRM-Text (DFM-Mimir v1.8) on CUDA:
++//!   - taps 5 recurrent HrmTextDecoderLayer outputs (bf16(h + r), matching HF output_hidden_states)
++//!   - runs BF16 DFlash2 layers via cuda.qmmf.Lane + GroupedDynamicCausalConv + cuda.block_attention (is_causal = false)
++//!   - shares Mimir's frozen target lm_head (FP8 / BF16 / NVFP4) + top-16 extraction + pairwise CandidateSelector walk.
++const std = @import("std");
++const core = @import("core");
++const cuda = @import("cuda");
++const lanes = @import("lanes");
++const dense = @import("cuda_dense");
++const cfg = @import("config.zig");
++const recipe = @import("cuda_recipe.zig");
++
++const dr = lanes.drafter;
++const Stream = lanes.Stream;
++const DeviceBuffer = cuda.DeviceBuffer;
++const Weight = cuda.qmmf.Weight;
++const Dense = dense.backend.Dense(recipe);
++
++const max_layers = 8;
++const max_blocks = 8;
++const max_block_rows = 16;
++const rows_most = max_blocks * max_block_rows;
++const absorb_chunk = 1024;
++const dim = 128;
++const selector_topk = 16;
++
++pub const Config = struct {
++    taps: [8]u32 = @splat(0),
++    tap_count: usize = 0,
++    layers: usize,
++    hidden: usize,
++    intermediate: usize,
++    heads: usize,
++    kv_heads: usize,
++    head_dim: usize,
++    block: usize,
++    mask: u32,
++    window: usize,
++    conv_k: usize,
++    conv_g: usize,
++    sel_rank: usize,
++    sel_k: usize,
++    embed_scale: f32,
++    eps: f32,
++    theta: f64,
++    vocab: usize,
++
++    pub fn parse(gpa: std.mem.Allocator, bytes: []const u8, target: cfg.Config) !Config {
++        var parsed = std.json.parseFromSlice(std.json.Value, gpa, bytes, .{}) catch return error.BadDraftConfig;
++        defer parsed.deinit();
++        if (parsed.value != .object) return error.BadDraftConfig;
++        const o = parsed.value.object;
++        const archs = o.get("architectures") orelse return error.BadDraftConfig;
++        if (archs != .array or archs.array.items.len != 1 or archs.array.items[0] != .string or !std.mem.eql(u8, archs.array.items[0].string, "DFlash2DraftModel")) return error.NotDFlash2;
++        const df = if (o.get("dflash_config")) |v| (if (v == .object) v.object else return error.BadDraftConfig) else return error.BadDraftConfig;
++
++        var c: Config = .{
++            .layers = try size(o, "num_hidden_layers"),
++            .hidden = try size(o, "hidden_size"),
++            .intermediate = try size(o, "intermediate_size"),
++            .heads = try size(o, "num_attention_heads"),
++            .kv_heads = try size(o, "num_key_value_heads"),
++            .head_dim = try size(o, "head_dim"),
++            .block = try pickSize(df, o, "block_size"),
++            .mask = try pickInt(u32, df, o, "mask_token_id"),
++            .window = size(o, "sliding_window") catch 2048,
++            .conv_k = pickSizeOr(df, o, "conv_kernel_size", 2),
++            .conv_g = pickSizeOr(df, o, "conv_group_size", 16),
++            .sel_rank = try pickSize(df, o, "selector_rank"),
++            .sel_k = try pickSize(df, o, "selector_top_k"),
++            .embed_scale = @floatCast(pickNumOr(df, o, "input_embedding_scale", 1.0)),
++            .eps = @floatCast(try number(o, "rms_norm_eps")),
++            .theta = number(o, "rope_theta") catch 10000.0,
++            .vocab = try size(o, "vocab_size"),
++        };
++        if (o.get("rope_parameters")) |rp| if (rp == .object) {
++            if (rp.object.get("rope_theta")) |v| c.theta = try numVal(v);
++        };
++        if (o.get("is_causal")) |v| if (v != .bool or v.bool) return error.UnsupportedDraftShape;
++        if (c.hidden != target.hidden or c.vocab != target.vocab) return error.DraftForAnotherTarget;
++        const taps = df.get("target_layer_ids") orelse return error.BadDraftConfig;
++        if (taps != .array or taps.array.items.len == 0 or taps.array.items.len > c.taps.len) return error.BadDraftConfig;
++        for (taps.array.items, 0..) |t, i| {
++            if (t != .integer or t.integer < 0) return error.BadDraftConfig;
++            if (t.integer >= target.slots()) return error.DraftForAnotherTarget;
++            const id: u32 = @intCast(t.integer);
++            if (i > 0 and id <= c.taps[i - 1]) return error.BadDraftConfig;
++            c.taps[i] = id;
++        }
++        c.tap_count = taps.array.items.len;
++        if (c.layers == 0 or c.layers > max_layers) return error.UnsupportedDraftShape;
++        if (c.head_dim != dim or c.kv_heads == 0 or c.heads % c.kv_heads != 0 or c.heads / c.kv_heads > 8) return error.UnsupportedDraftShape;
++        if (c.block < 2 or c.block > max_block_rows) return error.UnsupportedDraftShape;
++        if (c.conv_k == 0 or c.conv_k > 4 or c.conv_k > c.block or c.conv_g == 0 or c.hidden % c.conv_g != 0) return error.UnsupportedDraftShape;
++        if (c.sel_k != selector_topk or c.sel_rank == 0 or c.sel_rank % 32 != 0 or c.sel_rank > 1024) return error.UnsupportedDraftShape;
++        if (c.hidden % 64 != 0 or c.intermediate % 64 != 0 or (c.heads * dim) % 64 != 0 or (c.kv_heads * dim) % 64 != 0) return error.UnsupportedDraftShape;
++        if (c.mask >= c.vocab or c.window < 32) return error.BadDraftConfig;
++        return c;
++    }
++
++    pub fn convDynWidth(c: *const Config) usize {
++        return 2 * c.conv_k * (c.hidden / c.conv_g);
++    }
++};
++
++fn integer(comptime T: type, o: std.json.ObjectMap, key: []const u8) !T {
++    const v = o.get(key) orelse return error.BadDraftConfig;
++    return if (v == .integer) std.math.cast(T, v.integer) orelse error.BadDraftConfig else error.BadDraftConfig;
++}
++
++fn size(o: std.json.ObjectMap, key: []const u8) !usize {
++    const n = try integer(u32, o, key);
++    return if (n == 0) error.BadDraftConfig else n;
++}
++
++fn pickInt(comptime T: type, df: std.json.ObjectMap, top: std.json.ObjectMap, key: []const u8) !T {
++    if (df.get(key) != null) return integer(T, df, key);
++    return integer(T, top, key);
++}
++
++fn pickSize(df: std.json.ObjectMap, top: std.json.ObjectMap, key: []const u8) !usize {
++    if (df.get(key) != null) return size(df, key);
++    return size(top, key);
++}
++
++fn pickSizeOr(df: std.json.ObjectMap, top: std.json.ObjectMap, key: []const u8, default: usize) usize {
++    return pickSize(df, top, key) catch default;
++}
++
++fn numVal(v: std.json.Value) !f64 {
++    return switch (v) {
++        .integer => |i| @floatFromInt(i),
++        .float => |f| f,
++        else => error.BadDraftConfig,
++    };
++}
++
++fn number(o: std.json.ObjectMap, key: []const u8) !f64 {
++    return numVal(o.get(key) orelse return error.BadDraftConfig);
++}
++
++fn pickNumOr(df: std.json.ObjectMap, top: std.json.ObjectMap, key: []const u8, default: f64) f64 {
++    if (df.get(key)) |v| return numVal(v) catch default;
++    if (top.get(key)) |v| return numVal(v) catch default;
++    return default;
++}
++
++const Conv = struct {
++    proj: Weight, // [2 * conv_k * (D / conv_g), D] bf16 lane
++    base: u64, // [2, conv_k, D] bf16
++};
++
++const Layer = struct {
++    q: Weight,
++    k: Weight,
++    v: Weight,
++    o: Weight,
++    gate: Weight,
++    up: Weight,
++    down: Weight,
++    in_norm: u64,
++    post_norm: u64,
++    q_norm: u64,
++    k_norm: u64,
++    aconv: Conv,
++    mconv: Conv,
++};
++
++const Weights = struct {
++    fc: Weight,
++    hidden_norm: u64,
++    norm: u64,
++    mask_emb: u64,
++    sel_proj: Weight,
++    pcb: u64, // [vocab, sel_rank] bf16
++    scb: u64, // [vocab, sel_rank] bf16
++    layers: [max_layers]Layer,
++    buffers: std.ArrayList(DeviceBuffer) = .empty,
++
++    fn deinit(w: *Weights, gpa: std.mem.Allocator) void {
++        for (w.buffers.items) |*b| b.free();
++        w.buffers.deinit(gpa);
++    }
++
++    fn alloc(w: *Weights, gpa: std.mem.Allocator, d: *const cuda.Driver, bytes: usize) !DeviceBuffer {
++        try w.buffers.ensureUnusedCapacity(gpa, 1);
++        const b = try DeviceBuffer.alloc(d, @max(bytes, 256));
++        w.buffers.appendAssumeCapacity(b);
++        return b;
++    }
++};
++
++const Loader = struct {
++    gpa: std.mem.Allocator,
++    w: *Weights,
++    ck: *core.Checkpoint,
++    d: *const cuda.Driver,
++    s: cuda.Stream,
++    pack: *const cuda.modelopt.Packer,
++    stage: DeviceBuffer,
++
++    fn raw(l: *Loader, name: []const u8, shape: []const usize) !u64 {
++        const t = try l.ck.expect(name, .bf16, shape);
++        const b = try l.w.alloc(l.gpa, l.d, t.bytes.len);
++        try b.upload(0, t.bytes);
++        return b.ptr;
++    }
++
++    fn proj(l: *Loader, name: []const u8, n: usize, k: usize) !Weight {
++        const b16 = try l.ck.expect(name, .bf16, &.{ n, k });
++        try l.stage.upload(0, b16.bytes);
++        const b = try l.w.alloc(l.gpa, l.d, cuda.modelopt.padded(n) * k * 2);
++        try l.pack.bf16Lane(l.s, l.stage.ptr, b.ptr, n, k);
++        try l.s.synchronize();
++        return cuda.modelopt.bf16Weight(b.ptr, n, k);
++    }
++};
++
++fn loadWeights(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, s: cuda.Stream, dir: []const u8, c: *const Config, target_embed: u64) !Weights {
++    var ck = try core.Checkpoint.openModel(gpa, io, dir);
++    defer ck.close();
++    var pack = try cuda.modelopt.Packer.load(d);
++    defer pack.unload();
++
++    const h = c.hidden;
++    const qw = c.heads * dim;
++    const kw = c.kv_heads * dim;
++    const dyn_w = c.convDynWidth();
++    const max_proj_bytes = @max(c.tap_count * h * h, @max(c.intermediate * h, qw * h)) * 2;
++    var stage = try DeviceBuffer.alloc(d, max_proj_bytes);
++    defer stage.free();
++
++    var w: Weights = .{ .fc = undefined, .hidden_norm = 0, .norm = 0, .mask_emb = 0, .sel_proj = undefined, .pcb = 0, .scb = 0, .layers = undefined };
++    errdefer w.deinit(gpa);
++    var l: Loader = .{ .gpa = gpa, .w = &w, .ck = &ck, .d = d, .s = s, .pack = &pack, .stage = stage };
++
++    w.fc = try l.proj("fc.weight", h, c.tap_count * h);
++    w.hidden_norm = try l.raw("hidden_norm.weight", &.{h});
++    w.norm = try l.raw("norm.weight", &.{h});
++    if (ck.has("mask_embedding")) {
++        w.mask_emb = try l.raw("mask_embedding", &.{h});
++    } else {
++        const b = try w.alloc(gpa, d, h * 2);
++        try d.check(d.api.cuMemcpyDtoDAsync_v2(b.ptr, target_embed + @as(u64, c.mask) * h * 2, h * 2, s.handle), "cuMemcpyDtoDAsync");
++        w.mask_emb = b.ptr;
++    }
++    w.sel_proj = try l.proj("candidate_selector.hidden_projection.weight", c.sel_rank, h);
++    w.pcb = try l.raw("candidate_selector.predecessor_codebook", &.{ c.vocab, c.sel_rank });
++    w.scb = try l.raw("candidate_selector.successor_codebook", &.{ c.vocab, c.sel_rank });
++
++    var nb: [128]u8 = undefined;
++    for (w.layers[0..c.layers], 0..) |*ly, i| {
++        const f = struct {
++            fn name(b: []u8, layer: usize, suffix: []const u8) ![]const u8 {
++                return std.fmt.bufPrint(b, "layers.{d}.{s}", .{ layer, suffix });
++            }
++        }.name;
++        ly.* = .{
++            .in_norm = try l.raw(try f(&nb, i, "input_layernorm.weight"), &.{h}),
++            .post_norm = try l.raw(try f(&nb, i, "post_attention_layernorm.weight"), &.{h}),
++            .q_norm = try l.raw(try f(&nb, i, "self_attn.q_norm.weight"), &.{dim}),
++            .k_norm = try l.raw(try f(&nb, i, "self_attn.k_norm.weight"), &.{dim}),
++            .q = try l.proj(try f(&nb, i, "self_attn.q_proj.weight"), qw, h),
++            .k = try l.proj(try f(&nb, i, "self_attn.k_proj.weight"), kw, h),
++            .v = try l.proj(try f(&nb, i, "self_attn.v_proj.weight"), kw, h),
++            .o = try l.proj(try f(&nb, i, "self_attn.o_proj.weight"), h, qw),
++            .gate = try l.proj(try f(&nb, i, "mlp.gate_proj.weight"), c.intermediate, h),
++            .up = try l.proj(try f(&nb, i, "mlp.up_proj.weight"), c.intermediate, h),
++            .down = try l.proj(try f(&nb, i, "mlp.down_proj.weight"), h, c.intermediate),
++            .aconv = .{
++                .proj = try l.proj(try f(&nb, i, "attention_conv.kernel_projection.weight"), dyn_w, h),
++                .base = try l.raw(try f(&nb, i, "attention_conv.base_kernel"), &.{ 2, c.conv_k, h }),
++            },
++            .mconv = .{
++                .proj = try l.proj(try f(&nb, i, "mlp_conv.kernel_projection.weight"), dyn_w, h),
++                .base = try l.raw(try f(&nb, i, "mlp_conv.base_kernel"), &.{ 2, c.conv_k, h }),
++            },
++        };
++    }
++    if (ck.unused() != 0) return error.UnusedDraftTensors;
++    try s.synchronize();
++    return w;
++}
++
++/// One stream's drafter context: [layers, 2 (K,V), kv_heads, capacity, 128] bf16, plus its held draft chain.
++const Lane = struct {
++    kv: DeviceBuffer,
++    capacity: usize,
++    end: u64 = 0,
++    held: [max_block_rows]u32 = @splat(0),
++    held_len: u32 = 0,
++};
++
++pub const Drafter = struct {
++    gpa: std.mem.Allocator,
++    io: std.Io,
++    d: *const cuda.Driver,
++    target: *Dense,
++    s: cuda.Stream,
++    c: Config,
++    w: Weights,
++    qk: cuda.qk_rows.QkRows,
++    ba: cuda.block_attention.BlockAttention,
++    lanes: std.AutoHashMapUnmanaged(*Stream, *Lane) = .empty,
++    step_ms: f64 = 0.5,
++    buffers: std.ArrayList(DeviceBuffer) = .empty,
++    part_bytes: usize = 0,
++    x: Scratch = undefined,
++
++    const Scratch = struct {
++        inv: u64,
++        anc: u64,
++        pos: u64,
++        table: u64,
++        lens: u64,
++        fcx: u64,
++        h: u64,
++        normed: u64,
++        dyn: u64,
++        c_in: u64,
++        q: u64,
++        kk: u64,
++        vv: u64,
++        qh: u64,
++        kb: u64,
++        vb: u64,
++        part_att: u64,
++        att: u64,
++        o: u64,
++        gate: u64,
++        up: u64,
++        act: u64,
++        tk: u64,
++        logits: u64,
++        top_vals: u64,
++        top_ids: u64,
++        sel_gate: u64,
++        out_toks: u64,
++        junk: u64,
++        mm_part: u64,
++    };
++
++    pub fn init(gpa: std.mem.Allocator, io: std.Io, target: *Dense, s: cuda.Stream, dir: []const u8) !*Drafter {
++        const path = try std.fs.path.join(gpa, &.{ dir, "config.json" });
++        defer gpa.free(path);
++        const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1 << 20));
++        defer gpa.free(bytes);
++        const c = try Config.parse(gpa, bytes, target.e.w.config);
++
++        const x = try gpa.create(Drafter);
++        errdefer gpa.destroy(x);
++        x.* = .{ .gpa = gpa, .io = io, .d = target.d, .target = target, .s = s, .c = c, .w = undefined, .qk = undefined, .ba = undefined };
++
++        x.w = try loadWeights(gpa, io, x.d, x.s, dir, &x.c, target.e.w.embed);
++        errdefer x.w.deinit(gpa);
++        x.qk = try cuda.qk_rows.QkRows.load(x.d);
++        errdefer x.qk.unload();
++        x.ba = try cuda.block_attention.BlockAttention.load(x.d);
++        errdefer x.ba.unload();
++        errdefer {
++            for (x.buffers.items) |*b| b.free();
++            x.buffers.deinit(gpa);
++        }
++
++        const h = c.hidden;
++        const qw = c.heads * dim;
++        const kw = c.kv_heads * dim;
++        const dyn_w = c.convDynWidth();
++        const r = @max(rows_most, absorb_chunk);
++        const n1_max = max_blocks * (c.block - 1);
++
++        // Largest qmmf split-K partial buffer over every drafter projection and target lm_head.
++        const lane = &target.e.k.lane;
++        var pbytes: usize = 0;
++        const all_w = [_]struct { w: Weight, rows: usize }{
++            .{ .w = x.w.fc, .rows = absorb_chunk },
++            .{ .w = x.w.layers[0].k, .rows = absorb_chunk },
++            .{ .w = x.w.layers[0].v, .rows = absorb_chunk },
++            .{ .w = x.w.layers[0].q, .rows = rows_most },
++            .{ .w = x.w.layers[0].o, .rows = rows_most },
++            .{ .w = x.w.layers[0].gate, .rows = rows_most },
++            .{ .w = x.w.layers[0].up, .rows = rows_most },
++            .{ .w = x.w.layers[0].down, .rows = rows_most },
++            .{ .w = x.w.layers[0].aconv.proj, .rows = rows_most },
++            .{ .w = x.w.sel_proj, .rows = n1_max },
++            .{ .w = target.e.w.head, .rows = n1_max },
++        };
++        for (all_w) |it| {
++            for (1..@min(it.rows, 64) + 1) |rr| pbytes = @max(pbytes, lane.partBytes(rr, it.w));
++            pbytes = @max(pbytes, lane.partBytes(it.rows, it.w));
++        }
++        x.part_bytes = @max(pbytes, 256);
++
++        var inv: [dim / 2]f32 = undefined;
++        for (&inv, 0..) |*f, i| f.* = @floatCast(1.0 / std.math.pow(f64, c.theta, 2.0 * @as(f64, @floatFromInt(i)) / dim));
++
++        x.x = .{
++            .inv = try x.alloc(dim / 2 * 4),
++            .anc = try x.alloc(max_blocks * 4),
++            .pos = try x.alloc(r * 4),
++            .table = try x.alloc(max_blocks * 2 * 8),
++            .lens = try x.alloc(max_blocks * 4),
++            .fcx = try x.alloc(r * h * 2),
++            .h = try x.alloc(r * h * 2),
++            .normed = try x.alloc(r * h * 2),
++            .dyn = try x.alloc(rows_most * dyn_w * 2),
++            .c_in = try x.alloc(rows_most * h * 2),
++            .q = try x.alloc(rows_most * qw * 2),
++            .kk = try x.alloc(r * kw * 2),
++            .vv = try x.alloc(r * kw * 2),
++            .qh = try x.alloc(rows_most * qw * 2),
++            .kb = try x.alloc(rows_most * kw * 2),
++            .vb = try x.alloc(rows_most * kw * 2),
++            .part_att = try x.alloc(rows_most * qw * 2),
++            .att = try x.alloc(rows_most * qw * 2),
++            .o = try x.alloc(rows_most * h * 2),
++            .gate = try x.alloc(rows_most * c.intermediate * 2),
++            .up = try x.alloc(rows_most * c.intermediate * 2),
++            .act = try x.alloc(rows_most * c.intermediate * 2),
++            .tk = try x.alloc(n1_max * h * 2),
++            .logits = try x.alloc(n1_max * c.vocab * 2),
++            .top_vals = try x.alloc(n1_max * selector_topk * 4),
++            .top_ids = try x.alloc(n1_max * selector_topk * 4),
++            .sel_gate = try x.alloc(n1_max * c.sel_rank * 2),
++            .out_toks = try x.alloc(n1_max * 4),
++            .junk = try x.alloc(r * kw * 2),
++            .mm_part = try x.alloc(x.part_bytes),
++        };
++        try (DeviceBuffer{ .d = x.d, .ptr = x.x.inv, .len = dim / 2 * 4, .borrowed = true }).upload(0, std.mem.sliceAsBytes(&inv));
++        try x.warm();
++        std.log.info("HRM-Text DFlash2: {d} layers, block {d}, {d} taps, selector rank {d} top-{d}, draft block {d:.2} ms", .{ c.layers, c.block, c.tap_count, c.sel_rank, c.sel_k, x.step_ms * @as(f64, @floatFromInt(c.block - 1)) });
++        return x;
++    }
++
++    fn alloc(x: *Drafter, bytes: usize) !u64 {
++        const b = try DeviceBuffer.alloc(x.d, @max(bytes, 256));
++        errdefer {
++            var y = b;
++            y.free();
++        }
++        try x.buffers.append(x.gpa, b);
++        return b.ptr;
++    }
++
++    pub fn deinit(x: *Drafter) void {
++        x.s.synchronize() catch {};
++        var it = x.lanes.valueIterator();
++        while (it.next()) |l| x.dropLane(l.*);
++        x.lanes.deinit(x.gpa);
++        for (x.buffers.items) |*b| b.free();
++        x.buffers.deinit(x.gpa);
++        x.ba.unload();
++        x.qk.unload();
++        x.w.deinit(x.gpa);
++        x.gpa.destroy(x);
++    }
++
++    pub fn drafter(x: *Drafter) dr.Drafter {
++        return .{ .kind = "DFlash2", .ptr = x, .vtable = &.{ .taps = tapsFn, .facts = factsFn, .open = openFn, .absorb = absorbFn, .hold = holdFn, .held = heldFn, .release = releaseFn } };
++    }
++
++    fn cast(ptr: *anyopaque) *Drafter {
++        return @ptrCast(@alignCast(ptr));
++    }
++
++    fn tapsFn(ptr: *anyopaque) []const u32 {
++        const x = cast(ptr);
++        return x.c.taps[0..x.c.tap_count];
++    }
++
++    /// Initial per-depth prior for the lane depth rule until each stream observes its own acceptance.
++    const prior = [_]f64{ 0.72, 0.55, 0.48, 0.44, 0.40, 0.36, 0.32 };
++
++    fn factsFn(ptr: *anyopaque) dr.Facts {
++        const x = cast(ptr);
++        const depth: u32 = @intCast(x.c.block - 1);
++        return .{
++            .fixed_block = true,
++            .limit_shared_drafts = true,
++            .depth = depth,
++            .step_ms = x.step_ms,
++            .prior = prior[0..@min(prior.len, depth)],
++            .plain_guard = false,
++            .batched = true,
++            .stream_bytes = x.rowBytes() * x.target.m.context,
++        };
++    }
++
++    fn rowBytes(x: *const Drafter) usize {
++        return x.c.layers * 2 * x.c.kv_heads * dim * 2;
++    }
++
++    fn cache(x: *const Drafter, l: *const Lane, i: usize, values: bool) u64 {
++        return l.kv.ptr + (2 * i + @intFromBool(values)) * x.c.kv_heads * l.capacity * dim * 2;
++    }
++
++    fn newLane(x: *Drafter, capacity: usize) !*Lane {
++        const l = try x.gpa.create(Lane);
++        errdefer x.gpa.destroy(l);
++        l.* = .{ .kv = try DeviceBuffer.alloc(x.d, x.rowBytes() * capacity), .capacity = capacity };
++        return l;
++    }
++
++    fn dropLane(x: *Drafter, l: *Lane) void {
++        l.kv.free();
++        x.gpa.destroy(l);
++    }
++
++    fn openFn(ptr: *anyopaque, s: *Stream) anyerror!void {
++        const x = cast(ptr);
++        if (x.lanes.contains(s)) return error.DraftStreamOpen;
++        const capacity = @min(x.target.m.context, (s.prompt_len + s.max_new + 2 * x.c.block + 63) / 64 * 64);
++        const l = try x.newLane(@max(capacity, 64));
++        errdefer x.dropLane(l);
++        try x.lanes.put(x.gpa, s, l);
++    }
++
++    fn releaseFn(ptr: *anyopaque, s: *Stream) void {
++        const x = cast(ptr);
++        if (x.lanes.fetchRemove(s)) |e| {
++            x.s.synchronize() catch {};
++            x.dropLane(e.value);
++        }
++    }
++
++    fn heldFn(ptr: *anyopaque, streams: []const *Stream, out: []const []u32) anyerror!void {
++        const x = cast(ptr);
++        for (streams, out) |s, o| {
++            const l = x.lanes.get(s) orelse return error.DraftStreamUnknown;
++            if (o.len > l.held_len) return error.DraftHeldFewer;
++            @memcpy(o, l.held[0..o.len]);
++        }
++    }
++
++    fn upload(x: *Drafter, dst: u64, bytes: []const u8) !void {
++        try cuda.copy_source.enqueue(x.d, dst, bytes, x.s);
++    }
++
++    fn copy2d(x: *Drafter, dst: u64, dst_pitch: usize, src: u64, src_pitch: usize, width: usize, rows: usize) !void {
++        const p: cuda.abi.Memcpy2D = .{ .src = src, .src_pitch = src_pitch, .dst = dst, .dst_pitch = dst_pitch, .width = width, .height = rows };
++        try x.d.check(x.d.api.cuMemcpy2DAsync_v2(&p, x.s.handle), "cuMemcpy2DAsync");
++    }
++
++    fn matmul(x: *Drafter, in: u64, w: Weight, out: u64, rows: usize) !void {
++        try x.target.e.k.lane.matmul(x.s, in, w.k, rows, w, out, x.x.mm_part);
++    }
++
++    /// Absorb packed target tap rows [p0, p0 + n) into lane `l`'s per-layer KV caches.
++    fn absorbRows(x: *Drafter, l: *Lane, src: u64, n: usize, p0: u64) !void {
++        const c = &x.c;
++        const s = x.x;
++        const h = c.hidden;
++        const kw = c.kv_heads * dim;
++        var pos: [absorb_chunk]i32 = undefined;
++        for (pos[0..n], 0..) |*p, i| p.* = @intCast(p0 + i);
++        try x.upload(s.pos, std.mem.sliceAsBytes(pos[0..n]));
++        try x.matmul(src, x.w.fc, s.fcx, n);
++        try x.target.e.k.norms.addRmsTail(x.s, s.fcx, null, x.w.hidden_norm, s.h, s.normed, null, n, h, c.eps, .{ .round = true });
++        for (0..c.layers) |i| {
++            const ly = &x.w.layers[i];
++            try x.matmul(s.normed, ly.k, s.kk, n);
++            try x.matmul(s.normed, ly.v, s.vv, n);
++            const src_: cuda.qk_rows.Src = .{ .q = s.kk, .q_ld = @intCast(kw), .q_hs = dim, .k = s.kk, .k_ld = @intCast(kw), .k_hs = dim, .v = s.vv, .v_ld = @intCast(kw), .v_hs = dim };
++            const shape: cuda.qk_rows.Shape = .{ .norms = ly.k_norm, .norm_k = ly.k_norm, .norms_bf16 = true, .inv = s.inv, .rot = dim, .eps = c.eps, .round = true };
++            const at = p0 * dim * 2;
++            try x.qk.rowsFrom(x.s, src_, .{ .h = c.kv_heads, .hk = c.kv_heads, .dim = dim }, shape, s.pos, null, .{ .q = s.junk, .k = x.cache(l, i, false) + at, .v = x.cache(l, i, true) + at, .kv_ld = dim, .kv_hs = l.capacity * dim }, n);
++        }
++    }
++
++    fn absorbFn(ptr: *anyopaque, items: []const dr.Absorb) anyerror!void {
++        const x = cast(ptr);
++        const c = &x.c;
++        for (items) |it| {
++            const l = x.lanes.get(it.stream) orelse return error.DraftStreamUnknown;
++            const f = it.features;
++            if (f.space != .device or f.dtype != .bf16 or f.row_bytes != c.tap_count * c.hidden * 2) return error.DraftFeaturesUnsupported;
++            if (it.start > l.end or it.start + f.rows > l.capacity) return error.DraftContextGap;
++            var at: usize = 0;
++            while (at < f.rows) : (at += absorb_chunk) {
++                const n = @min(absorb_chunk, f.rows - at);
++                try x.absorbRows(l, f.buffer + f.offset + at * f.row_bytes, n, it.start + at);
++            }
++            l.end = it.start + f.rows;
++            l.held_len = 0;
++        }
++    }
++
++    const Block = struct { lane: *Lane, pending: u32, anchor: u64, depth: u32 };
++
++    /// Run a batch of DFlash2 blocks (always full trained `block_size`), shared target lm_head, top-16 & path selector walk.
++    fn blocks(x: *Drafter, bs: []const Block) !void {
++        const c = &x.c;
++        const s = x.x;
++        const own = x.target.e.own;
++        const norms = &x.target.e.k.norms;
++        const B = c.block;
++        const h = c.hidden;
++        const qw = c.heads * dim;
++        const kw = c.kv_heads * dim;
++        const g = c.heads / c.kv_heads;
++        const rows = bs.len * B;
++        const n1 = bs.len * (B - 1);
++
++        var anc: [max_blocks]i32 = undefined;
++        var pos: [rows_most]i32 = undefined;
++        var lens: [max_blocks]i32 = undefined;
++        var table: [max_blocks * 2]u64 = undefined;
++        for (bs, 0..) |b, j| {
++            anc[j] = @intCast(b.pending);
++            for (0..B) |r| pos[j * B + r] = @intCast(b.anchor + r);
++            lens[j] = @intCast(b.anchor);
++        }
++        try x.upload(s.anc, std.mem.sliceAsBytes(anc[0..bs.len]));
++        try x.upload(s.pos, std.mem.sliceAsBytes(pos[0..rows]));
++        try x.upload(s.lens, std.mem.sliceAsBytes(lens[0..bs.len]));
++
++        try own.df2Embed(x.s, s.anc, x.target.e.w.embed, x.w.mask_emb, s.h, bs.len, B, h, c.embed_scale);
++
++        for (0..c.layers) |i| {
++            const ly = &x.w.layers[i];
++            // Attention sublayer wrapped by two-tap GroupedDynamicCausalConv
++            try norms.addRmsTail(x.s, s.h, null, ly.in_norm, s.fcx, s.normed, null, rows, h, c.eps, .{ .round = true });
++            try x.matmul(s.normed, ly.aconv.proj, s.dyn, rows);
++            try own.df2ConvPrep(x.s, s.normed, s.dyn, ly.aconv.base, s.c_in, rows, B, h, c.conv_k, c.conv_g);
++            try x.matmul(s.c_in, ly.q, s.q, rows);
++            try x.matmul(s.c_in, ly.k, s.kk, rows);
++            try x.matmul(s.c_in, ly.v, s.vv, rows);
++
++            const src: cuda.qk_rows.Src = .{ .q = s.q, .q_ld = @intCast(qw), .q_hs = dim, .k = s.kk, .k_ld = @intCast(kw), .k_hs = dim, .v = s.vv, .v_ld = @intCast(kw), .v_hs = dim };
++            const shape: cuda.qk_rows.Shape = .{ .norms = ly.q_norm, .norm_k = ly.k_norm, .norms_bf16 = true, .inv = s.inv, .rot = dim, .eps = c.eps, .round = true };
++            try x.qk.rowsFrom(x.s, src, .{ .h = c.heads, .hk = c.kv_heads, .dim = dim }, shape, s.pos, null, .{ .q = s.qh, .k = s.kb, .v = s.vb, .q_ld = dim, .q_hs = rows * dim, .kv_ld = dim, .kv_hs = rows * dim }, rows);
++
++            for (0..c.kv_heads) |kh| {
++                for (bs, 0..) |b, j| {
++                    table[2 * j] = x.cache(b.lane, i, false) + kh * b.lane.capacity * dim * 2;
++                    table[2 * j + 1] = x.cache(b.lane, i, true) + kh * b.lane.capacity * dim * 2;
++                }
++                try x.upload(s.table, std.mem.sliceAsBytes(table[0 .. 2 * bs.len]));
++                const sh: cuda.block_attention.Shape = .{ .h = g, .hk = 1, .rows = rows, .block = B, .window = c.window - 1, .scale = 1.0 / @sqrt(@as(f32, dim)), .causal = false };
++                try x.ba.run(x.s, s.qh + kh * g * rows * dim * 2, s.kb + kh * rows * dim * 2, s.vb + kh * rows * dim * 2, s.table, s.lens, s.part_att, sh);
++                try x.copy2d(s.att + kh * g * dim * 2, qw * 2, s.part_att, g * dim * 2, g * dim * 2, rows);
++            }
++            try x.matmul(s.att, ly.o, s.o, rows);
++            try own.df2ConvFinish(x.s, s.h, s.o, s.dyn, ly.aconv.base, rows, B, h, c.conv_k, c.conv_g);
++
++            // MLP sublayer wrapped by two-tap GroupedDynamicCausalConv
++            try norms.addRmsTail(x.s, s.h, null, ly.post_norm, s.fcx, s.normed, null, rows, h, c.eps, .{ .round = true });
++            try x.matmul(s.normed, ly.mconv.proj, s.dyn, rows);
++            try own.df2ConvPrep(x.s, s.normed, s.dyn, ly.mconv.base, s.c_in, rows, B, h, c.conv_k, c.conv_g);
++            try x.matmul(s.c_in, ly.gate, s.gate, rows);
++            try x.matmul(s.c_in, ly.up, s.up, rows);
++            try own.df2SiluMul(x.s, s.gate, s.up, s.act, rows * c.intermediate);
++            try x.matmul(s.act, ly.down, s.o, rows);
++            try own.df2ConvFinish(x.s, s.h, s.o, s.dyn, ly.mconv.base, rows, B, h, c.conv_k, c.conv_g);
++        }
++
++        // Final norm -> take rows b = 1..B-1 -> shared frozen target lm_head -> top-16 -> pairwise selector walk
++        try norms.addRmsTail(x.s, s.h, null, x.w.norm, s.fcx, s.normed, null, rows, h, c.eps, .{ .round = true });
++        try own.df2Take(x.s, s.normed, s.tk, bs.len, B, h);
++        try x.matmul(s.tk, x.target.e.w.head, s.logits, n1);
++        try own.df2Topk(x.s, s.logits, c.vocab, s.top_vals, s.top_ids, n1);
++        try x.matmul(s.tk, x.w.sel_proj, s.sel_gate, n1);
++        try own.df2Walk(x.s, s.top_vals, s.top_ids, s.sel_gate, c.sel_rank, x.w.pcb, x.w.scb, s.anc, bs.len, B - 1, s.out_toks);
++    }
++
++    fn holdFn(ptr: *anyopaque, items: []const dr.Hold) anyerror!void {
++        const x = cast(ptr);
++        const P = x.c.block - 1;
++        var at: usize = 0;
++        while (at < items.len) {
++            var bs: [max_blocks]Block = undefined;
++            var n: usize = 0;
++            while (at < items.len and n < max_blocks) : (at += 1) {
++                const it = items[at];
++                const l = x.lanes.get(it.stream) orelse return error.DraftStreamUnknown;
++                if (it.depth == 0 or it.depth > P or it.position == 0) return error.DraftDepth;
++                if (it.lanes != null) return error.DraftTreesUnsupported;
++                const anchor = it.position - 1;
++                if (l.end != anchor or anchor + x.c.block > l.capacity + x.c.block) return error.DraftContextGap;
++                bs[n] = .{ .lane = l, .pending = it.pending, .anchor = anchor, .depth = it.depth };
++                n += 1;
++            }
++            try x.blocks(bs[0..n]);
++            var toks: [max_blocks * max_block_rows]u32 = undefined;
++            try x.s.synchronize();
++            try cuda.memory.download(x.d, x.x.out_toks, std.mem.asBytes(&toks)[0 .. n * P * 4]);
++            for (bs[0..n], 0..) |b, j| {
++                for (toks[j * P ..][0..b.depth], 0..) |t, i| {
++                    if (t >= x.c.vocab) return error.DraftNonfinite;
++                    b.lane.held[i] = t;
++                }
++                b.lane.held_len = b.depth;
++            }
++        }
++    }
++
++    /// Time one fixed DFlash2 block pass on a tiny empty lane (does not touch target KV pages).
++    fn warm(x: *Drafter) !void {
++        const l = try x.newLane(64);
++        defer x.dropLane(l);
++        var best: f64 = std.math.inf(f64);
++        for (0..4) |i| {
++            const t0 = std.Io.Clock.awake.now(x.io);
++            try x.blocks(&.{.{ .lane = l, .pending = 2, .anchor = 0, .depth = @intCast(x.c.block - 1) }});
++            try x.s.synchronize();
++            const ms = @as(f64, @floatFromInt(t0.durationTo(std.Io.Clock.awake.now(x.io)).toNanoseconds())) / 1e6;
++            if (i > 0) best = @min(best, ms);
++        }
++        x.step_ms = best / @as(f64, @floatFromInt(x.c.block - 1));
++    }
++};
++
++/// Native host entry point invoked by cuda_dense.TextWithDrafter.openDrafter.
++pub fn open(gpa: std.mem.Allocator, io: std.Io, target: *Dense, s: cuda.Stream, dir: []const u8, bits: u8) !struct {
++    drafter: dr.Drafter,
++    ctx: *anyopaque,
++    close: *const fn (*anyopaque) void,
++    reserve: *const fn (*anyopaque, u32) anyerror!void,
++} {
++    // BF16 weights run natively via qmmf.Lane; accept default --drafter-bits (4) or 0 (bf16).
++    _ = bits;
++    if (target.lanes.count() != 0) return error.TapsAfterStreams;
++    const d = try Drafter.init(gpa, io, target, s, dir);
++    return .{ .drafter = d.drafter(), .ctx = d, .close = closeFn, .reserve = reserveNone };
++}
++
++fn closeFn(p: *anyopaque) void {
++    const d: *Drafter = @ptrCast(@alignCast(p));
++    d.deinit();
++}
++
++fn reserveNone(_: *anyopaque, _: u32) anyerror!void {}
++
++test "HRM-Text DFlash2 config parses the Mimir v1.8 export and refuses mismatched targets" {
++    const a = std.testing.allocator;
++    const target = try cfg.parse(a, @embedFile("fixtures/config.json"));
++    const fixture =
++        \\{"architectures":["DFlash2DraftModel"],"model_type":"dflash2_hrm_text","attention_bias":false,
++        \\"hidden_act":"silu","hidden_size":1536,"intermediate_size":4096,"num_hidden_layers":4,
++        \\"num_attention_heads":12,"num_key_value_heads":4,"head_dim":128,"rms_norm_eps":1e-6,
++        \\"rope_theta":10000.0,"sliding_window":2048,"is_causal":false,"vocab_size":262144,
++        \\"dflash_config":{"block_size":8,"mask_token_id":4,"conv_kernel_size":2,"conv_group_size":16,
++        \\"selector_rank":128,"selector_top_k":16,"target_layer_ids":[15,47,63,111,127],"input_embedding_scale":1.0}}
++    ;
++    const c = try Config.parse(a, fixture, target);
++    try std.testing.expectEqual(@as(usize, 4), c.layers);
++    try std.testing.expectEqual(@as(usize, 8), c.block);
++    try std.testing.expectEqual(@as(u32, 4), c.mask);
++    try std.testing.expectEqual(@as(usize, 5), c.tap_count);
++    try std.testing.expectEqualSlices(u32, &.{ 15, 47, 63, 111, 127 }, c.taps[0..c.tap_count]);
++    try std.testing.expectEqual(@as(usize, 384), c.convDynWidth());
++
++    const wrong_arch = try std.mem.replaceOwned(u8, a, fixture, "DFlash2DraftModel", "DFlashDraftModel");
++    defer a.free(wrong_arch);
++    try std.testing.expectError(error.NotDFlash2, Config.parse(a, wrong_arch, target));
++
++    const wrong_hidden = try std.mem.replaceOwned(u8, a, fixture, "\"hidden_size\":1536", "\"hidden_size\":2048");
++    defer a.free(wrong_hidden);
++    try std.testing.expectError(error.DraftForAnotherTarget, Config.parse(a, wrong_hidden, target));
++
++    const causal = try std.mem.replaceOwned(u8, a, fixture, "\"is_causal\":false", "\"is_causal\":true");
++    defer a.free(causal);
++    try std.testing.expectError(error.UnsupportedDraftShape, Config.parse(a, causal, target));
++
++    const bad_tap = try std.mem.replaceOwned(u8, a, fixture, "127]", "128]");
++    defer a.free(bad_tap);
++    try std.testing.expectError(error.DraftForAnotherTarget, Config.parse(a, bad_tap, target));
++}
+diff --git a/zig/src/families/hrm_text/cuda_kernels.zig b/zig/src/families/hrm_text/cuda_kernels.zig
+index 25e704e..61d9d8a 100644
+--- a/zig/src/families/hrm_text/cuda_kernels.zig
++++ b/zig/src/families/hrm_text/cuda_kernels.zig
+@@ -38,6 +38,14 @@ pub const Kernels = struct {
+     fp4_gemv_sk: [2]cuda.Function, // LE8 (rows <= 8), FULL (rows > 8, 16-row tiles)
+     fp4_gemv_wide: [2]cuda.Function,
+     fp4_swiglu: [2]cuda.Function,
++    tap_add_fn: cuda.Function,
++    df2_embed_fn: cuda.Function,
++    df2_conv_prep_fn: cuda.Function,
++    df2_conv_finish_fn: cuda.Function,
++    df2_silu_mul_fn: cuda.Function,
++    df2_take_fn: cuda.Function,
++    df2_topk_fn: cuda.Function,
++    df2_walk_fn: cuda.Function,
+     use_gemv: bool,
+     pdl: bool,
+ 
+@@ -70,6 +78,14 @@ pub const Kernels = struct {
+                 try mod.function("tf_hrm_fp4_swiglu_8"),
+                 try mod.function("tf_hrm_fp4_swiglu_16"),
+             },
++            .tap_add_fn = try mod.function("tf_hrm_tap_add"),
++            .df2_embed_fn = try mod.function("tf_hrm_df2_embed"),
++            .df2_conv_prep_fn = try mod.function("tf_hrm_df2_conv_prep"),
++            .df2_conv_finish_fn = try mod.function("tf_hrm_df2_conv_finish"),
++            .df2_silu_mul_fn = try mod.function("tf_hrm_df2_silu_mul"),
++            .df2_take_fn = try mod.function("tf_hrm_df2_take"),
++            .df2_topk_fn = try mod.function("tf_hrm_df2_topk"),
++            .df2_walk_fn = try mod.function("tf_hrm_df2_walk"),
+             .use_gemv = dense.kernels.envFlag("TF_HRM_GEMV", true),
+             .pdl = dense.kernels.envFlag("TF_DENSE_PDL", true) and cap_major >= 9,
+         };
+@@ -225,6 +241,86 @@ pub const Kernels = struct {
+         const f = if (kv8) k.mha_fp8_fn else k.mha_bf16_fn;
+         try cuda.launch.launch(f, .{ .grid = .{ .x = @intCast(rows), .y = @intCast(heads), .z = @intCast(z) }, .block = .{ .x = mha_threads } }, s, &a);
+     }
++
++    /// Capture HrmTextDecoderLayer output bf16(h + r) (or h as-is when r is null) into taps [rows, ntaps, d] at `tap_idx`.
++    pub fn tapAdd(k: *const Kernels, s: cuda.Stream, h: u64, r: ?u64, dst: u64, rows: usize, d: usize, ntaps: usize, tap_idx: usize) !void {
++        const grid = try rowGrid(rows, d) orelse return;
++        var a: cuda.Args = .{};
++        for ([_]u64{ h, r orelse 0, dst }) |v| a.add(v);
++        for ([_]usize{ d, ntaps, tap_idx }) |v| a.add(int(v));
++        try cuda.launch.launch(k.tap_add_fn, .{ .grid = grid, .block = .{ .x = row_threads } }, s, &a);
++    }
++
++    /// DFlash2 block embed: row 0 = bf16(table[anc[s]] * scale), rows 1..block-1 = mask_emb.
++    pub fn df2Embed(k: *const Kernels, s: cuda.Stream, anc: u64, table: u64, mask_emb: u64, out: u64, streams: usize, block: usize, d: usize, scale: f32) !void {
++        const grid = try rowGrid(streams * block, d) orelse return;
++        var a: cuda.Args = .{};
++        for ([_]u64{ anc, table, mask_emb, out }) |v| a.add(v);
++        a.add(int(block));
++        a.add(int(d));
++        a.add(scale);
++        try cuda.launch.launch(k.df2_embed_fn, .{ .grid = grid, .block = .{ .x = row_threads } }, s, &a);
++    }
++
++    /// GroupedDynamicCausalConv.prepare (side 0).
++    pub fn df2ConvPrep(k: *const Kernels, s: cuda.Stream, h: u64, dyn: u64, base: u64, out: u64, rows: usize, block: usize, d: usize, kt: usize, gs: usize) !void {
++        if (rows == 0) return;
++        var a: cuda.Args = .{};
++        for ([_]u64{ h, dyn, base, out }) |v| a.add(v);
++        for ([_]usize{ block, d, kt, gs }) |v| a.add(int(v));
++        try cuda.launch.launch(k.df2_conv_prep_fn, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = row_threads } }, s, &a);
++    }
++
++    /// GroupedDynamicCausalConv.finish (side 1) added in place to `res`.
++    pub fn df2ConvFinish(k: *const Kernels, s: cuda.Stream, res: u64, y: u64, dyn: u64, base: u64, rows: usize, block: usize, d: usize, kt: usize, gs: usize) !void {
++        if (rows == 0) return;
++        var a: cuda.Args = .{};
++        for ([_]u64{ res, y, dyn, base }) |v| a.add(v);
++        for ([_]usize{ block, d, kt, gs }) |v| a.add(int(v));
++        try cuda.launch.launch(k.df2_conv_finish_fn, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = row_threads } }, s, &a);
++    }
++
++    /// Separate-buffer BF16 SwiGLU: out = bf16(bf16(silu(gate)) * up).
++    pub fn df2SiluMul(k: *const Kernels, s: cuda.Stream, gate: u64, up: u64, out: u64, n: usize) !void {
++        if (n == 0) return;
++        var a: cuda.Args = .{};
++        for ([_]u64{ gate, up, out }) |v| a.add(v);
++        a.add(@as(i64, @intCast(n)));
++        try cuda.launch.launch(k.df2_silu_mul_fn, .{ .grid = .{ .x = @intCast((n + row_threads - 1) / row_threads) }, .block = .{ .x = row_threads } }, s, &a);
++    }
++
++    /// Copy draft rows b = 1..block-1 of each stream into packed [streams * (block - 1), d].
++    pub fn df2Take(k: *const Kernels, s: cuda.Stream, src: u64, dst: u64, streams: usize, block: usize, d: usize) !void {
++        const grid = try rowGrid(streams * (block - 1), d) orelse return;
++        var a: cuda.Args = .{};
++        for ([_]u64{ src, dst }) |v| a.add(v);
++        a.add(int(block));
++        a.add(int(d));
++        try cuda.launch.launch(k.df2_take_fn, .{ .grid = grid, .block = .{ .x = row_threads } }, s, &a);
++    }
++
++    /// Extract top-16 unary candidates from BF16 logits [n1, vocab].
++    pub fn df2Topk(k: *const Kernels, s: cuda.Stream, logits: u64, vocab: usize, out_vals: u64, out_ids: u64, n1: usize) !void {
++        if (n1 == 0) return;
++        var a: cuda.Args = .{};
++        a.add(logits);
++        a.add(int(vocab));
++        a.add(out_vals);
++        a.add(out_ids);
++        try cuda.launch.launch(k.df2_topk_fn, .{ .grid = .{ .x = @intCast(n1) }, .block = .{ .x = row_threads } }, s, &a);
++    }
++
++    /// CandidateSelector greedy walk: [streams, block - 1] u32 draft token IDs.
++    pub fn df2Walk(k: *const Kernels, s: cuda.Stream, top_vals: u64, top_ids: u64, gate: u64, rank: usize, pcb: u64, scb: u64, anc: u64, streams: usize, p: usize, out_toks: u64) !void {
++        if (streams == 0 or p == 0) return;
++        var a: cuda.Args = .{};
++        for ([_]u64{ top_vals, top_ids, gate }) |v| a.add(v);
++        a.add(int(rank));
++        for ([_]u64{ pcb, scb, anc }) |v| a.add(v);
++        a.add(int(p));
++        a.add(out_toks);
++        try cuda.launch.launch(k.df2_walk_fn, .{ .grid = .{ .x = @intCast(streams) }, .block = .{ .x = 512 } }, s, &a);
++    }
+ };
+ 
+ test "HRM-Text row grids: every row and column covered, empty calls launch nothing, oversize refused" {
+diff --git a/zig/src/families/hrm_text/cuda_recipe.zig b/zig/src/families/hrm_text/cuda_recipe.zig
+index 77519a0..134c558 100644
+--- a/zig/src/families/hrm_text/cuda_recipe.zig
++++ b/zig/src/families/hrm_text/cuda_recipe.zig
+@@ -29,6 +29,7 @@ pub const prompt_rows: u32 = cfg.max_context;
+ 
+ pub const Weights = wts.Weights;
+ pub const Kernels = kern.Kernels;
++pub const Drafter = @import("cuda_dflash2.zig");
+ 
+ /// The engine's geometry of an admitted HRM-Text config: a layer per stack call's layer, multi-head attention.
+ pub fn geometryOf(c: cfg.Config) dense.Geometry {
+@@ -171,6 +172,16 @@ fn tapped(p: P, class: []const u8, i: usize, in: u64, k: usize, y: u64, n: usize
+     try p.tap(try std.fmt.bufPrint(&stage, "{s}.{d}.y", .{ class, i }), y, n);
+ }
+ 
++/// Capture HrmTextDecoderLayer output bf16(x.h + x.r) into the feature tap buffer for DFlash2.
++pub fn tapLayer(p: P, tap_idx: usize, dst: u64, ntaps: usize) !void {
++    try p.own.tapAdd(p.s, p.m.s.h, p.m.s.r, dst, p.rows, p.g.hidden, ntaps, tap_idx);
++}
++
++/// Capture final_norm output x.x into the feature tap buffer (matches HF tie_last_hidden_states=True on the last layer).
++pub fn tapFinal(p: P, tap_idx: usize, dst: u64, ntaps: usize) !void {
++    try p.own.tapAdd(p.s, p.m.s.x, null, dst, p.rows, p.g.hidden, ntaps, tap_idx);
++}
++
+ /// The last H call ends: its last residual and its final norm, z_H, the head's input rows.
+ pub fn final(p: P) !void {
+     try p.own.addRms(p.s, p.m.s.h, p.m.s.r, p.m.s.x, p.rows, p.g.hidden, p.g.eps);
+@@ -188,6 +199,10 @@ pub fn explain(err: anyerror) ?[]const u8 {
+         error.UnsupportedHrmPrecision => "this HRM-Text checkpoint is quantized another way: the recipe reads BF16 or a ModelOpt NVFP4 export (weights only, blocks of 16)",
+         error.HrmPastPromptRows => std.fmt.comptimePrint("this HRM-Text checkpoint names a window past {d} tokens: a PrefixLM prompt runs whole in one {d}-row chunk", .{ prompt_rows, prompt_rows }),
+         error.HrmShape, error.HrmTensorCount => "this HRM-Text checkpoint's tensors are not the release's (BF16) or its NVFP4 export's: download or export it again",
++        error.NotDFlash2, error.BadDraftConfig => "--drafter: this checkpoint is not a DFlash2DraftModel config",
++        error.DraftForAnotherTarget => "--drafter: this DFlash2 drafter does not match this HRM-Text target's hidden size, vocab, or layer count",
++        error.UnsupportedDraftShape => "--drafter: this DFlash2 drafter's head_dim (128), selector_top_k (16), conv_kernel_size (1..4), or block_size (2..16) is not supported",
++        error.UnusedDraftTensors => "--drafter: this DFlash2 checkpoint contains unexpected unused tensors",
+         else => null,
+     };
+ }

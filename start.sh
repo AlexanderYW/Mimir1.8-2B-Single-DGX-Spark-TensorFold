@@ -4,15 +4,18 @@
 # serve on port 8890, waits until the OpenAI API answers, then runs a smoke test. Stop it with ./stop.sh.
 #
 # Usage: ./start.sh [restart] [extra tensorfold-native serve args]
-#   ./start.sh                         # up to 4 requests at once, an 8192-token window, context-copy drafts, greedy
+#   ./start.sh                         # up to 4 requests at once, 8192-token window, DFlash2 drafter + copies, greedy
 #   ./start.sh restart                 # stop, then start again; the new arguments are checked before stopping
 #   ./start.sh restart --parallel 8 --context 4096
 #   FORMAT=bf16 ./start.sh restart     # the release's BF16 weights (exported as stored) instead of NVFP4
-#   DRAFTS=0 ./start.sh restart        # no context-copy drafts (--no-drafts)
+#   DRAFTER_ID="" ./start.sh restart   # context-copy drafts only (skip the Hugging Face DFlash2 drafter)
+#   DRAFTER_DIR=/path ./start.sh restart  # use a local DFlash2 checkpoint folder instead of DRAFTER_ID
+#   DRAFTS=0 ./start.sh restart        # no drafts at all (--no-drafts)
 #   DRY_RUN=1 ./start.sh               # print the docker command and exit
 # Extra arguments go to tensorfold-native serve after the defaults, so they win.
 # Settings, from the environment or ./.env (scripts/config.sh):
 #   serving  CONTEXT, PARALLEL, MAX_TOKENS, THINKING, DRAFTS, TEMPERATURE, TOP_P, TOP_K, SERVED_NAME, HOST, PORT
+#   drafter  DRAFTER_ID, DRAFTER_REVISION, DRAFTER_DIR
 #   export   FORMAT, HEAD_FORMAT, WINDOW, EXPORT_DEVICE, EXPORT_ROOT
 #   files    MODEL_ID, MODEL_REVISION, HF_CACHE, KERNEL_CACHE, STATE_DIR
 #   image    IMAGE, TF_REPO, TF_REF, ZIG_VERSION, BASE_IMAGE, CONTAINER_NAME
@@ -43,6 +46,7 @@ SERVE_ARGS=(--context "$CONTEXT" --parallel "$PARALLEL" --max-tokens "$MAX_TOKEN
 [[ "$KV_CACHE" == fp8 ]] && SERVE_ARGS+=(--kv-cache fp8)
 if [[ "$THINKING" == 1 ]]; then SERVE_ARGS+=(--thinking); else SERVE_ARGS+=(--no-thinking); fi
 [[ "$DRAFTS" == 1 ]] || SERVE_ARGS+=(--no-drafts)
+DRAFTER_VOL=()
 USER_ARGS=("$@")
 arg_value() {
   local flag=$1 value="" i
@@ -72,9 +76,18 @@ echo
 banner
 kv_shown=$(arg_value --kv-cache); kv_shown=${kv_shown:-bf16}
 printf '\n%s  DFM-Mimir v1.8 on TensorFold v%s (%s) + %s patches%s\n' "$M" "$TF_RELEASE_VERSION" "${TF_REF:0:7}" "$(compgen -G 'patches/*.patch' | wc -l)" "$R"
+if [[ "$DRAFTS" == 0 ]]; then
+  draft_shown=off
+elif [[ -n "${DRAFTER_DIR:-}" ]]; then
+  draft_shown="dflash2 ($(basename "$DRAFTER_DIR"))"
+elif [[ -n "${DRAFTER_ID:-}" ]]; then
+  draft_shown="dflash2 (${DRAFTER_ID##*/}${DRAFTER_REVISION:+@${DRAFTER_REVISION:0:8}})"
+else
+  draft_shown=copies
+fi
 printf '%s  %s · %s (head %s) · kv %s · %s at once · %s-token window · drafts %s · port %s%s\n\n' "$D" "$MODEL_ID" "$FORMAT" \
   "$( [[ "$FORMAT" == nvfp4 ]] && echo "$HEAD_FORMAT" || echo bf16 )" "$kv_shown" \
-  "$(arg_value --parallel)" "$(arg_value --context)" "$( [[ "$DRAFTS" == 1 ]] && echo copies || echo off)" "$PORT" "$R"
+  "$(arg_value --parallel)" "$(arg_value --context)" "$draft_shown" "$PORT" "$R"
 STEPS=5
 step() { printf '%s[%s/%s]%s %s%s%s\n' "$M" "$1" "$STEPS" "$R" "$B" "$2" "$R"; }
 
@@ -114,11 +127,29 @@ KCACHE=$(docker image inspect -f '{{index .Config.Labels "tf.patches"}}' "$IMAGE
 OUT=$(export_dir)
 [[ -f "$OUT/export.json" ]] || missing "the $FORMAT export $OUT is missing: $why make it"
 MODEL_ARG=$(export_in_container)
+ACTIVE_DRAFTER=$(resolved_drafter_dir || true)
+if [[ -n "$ACTIVE_DRAFTER" ]]; then
+  if [[ -f "$ACTIVE_DRAFTER/config.json" && -f "$ACTIVE_DRAFTER/model.safetensors" ]]; then
+    DRAFTER_ABS=$(readlink -f "$ACTIVE_DRAFTER")
+    HF_ABS=$(readlink -f "$HF_CACHE")
+    # HF snapshots symlink into ../../blobs/, so mount HF_CACHE at /hf when the drafter lives inside it.
+    if [[ "$DRAFTER_ABS" == "$HF_ABS/"* ]]; then
+      DRAFTER_VOL=(-v "$HF_ABS":/hf:ro)
+      SERVE_ARGS+=(--drafter "/hf/${DRAFTER_ABS#"$HF_ABS"/}")
+    else
+      DRAFTER_VOL=(-v "$DRAFTER_ABS":/drafter:ro)
+      SERVE_ARGS+=(--drafter /drafter)
+    fi
+  else
+    missing "the DFlash2 drafter at $ACTIVE_DRAFTER is missing: $why download it"
+    SERVE_ARGS+=(--drafter /drafter)
+  fi
+fi
 
 step 2 "Checks: arguments, previous server, port, memory"
 if (( have_image )); then
   code=0
-  docker run --rm --network none --entrypoint /opt/tensorfold/native/bin/tensorfold-native "$IMAGE" \
+  docker run --rm --network none "${DRAFTER_VOL[@]}" --entrypoint /opt/tensorfold/native/bin/tensorfold-native "$IMAGE" \
     serve /nonexistent/argument-check --name "$SERVED_NAME" --host "$HOST" --port "$PORT" "${SERVE_ARGS[@]}" "${USER_ARGS[@]}" \
     >/dev/null 2>"$STATE_DIR/args.err" || code=$?
   if (( code == 2 )) || ! grep -q 'neither a directory' "$STATE_DIR/args.err"; then
@@ -168,6 +199,7 @@ here_cmd=(docker run -d --name "$CONTAINER_NAME"
           --ulimit memlock=-1 --ulimit stack=67108864
           "${ENV_ARGS[@]}" "${KEY_ARGS[@]}"
           -v "$EXPORT_ROOT":/models:ro
+          "${DRAFTER_VOL[@]}"
           -v "$KERNEL_CACHE/$KCACHE":/cache
           "$IMAGE"
           tensorfold-native serve "$MODEL_ARG" --name "$SERVED_NAME" --host "$HOST" --port "$PORT"
@@ -233,7 +265,7 @@ cat <<EOF
     API      http://${IP:-<spark-address>}:$PORT/v1   (model: $SERVED)
     Loaded   in ${LOADED_S}s · ${avail_gb} GiB was free
     Model    $MODEL_ID @ ${MODEL_REVISION:0:8} ($QUANT_LABEL)
-    Window   $(arg_value --context) tokens · kv $kv_shown · $(arg_value --parallel) at once · drafts $( [[ "$DRAFTS" == 1 ]] && echo copies || echo off)
+    Window   $(arg_value --context) tokens · kv $kv_shown · $(arg_value --parallel) at once · drafts $draft_shown
     Logs     docker logs -f $CONTAINER_NAME
     Restart  ./start.sh restart
     Stop     ./stop.sh

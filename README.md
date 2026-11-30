@@ -4,20 +4,23 @@ Serve **DFM-Mimir v1.8** from Danish Foundation Models on a single NVIDIA DGX Sp
 API. The checkpoint is [`danish-foundation-models/DFM-Mimir-v1.8`](https://huggingface.co/danish-foundation-models/DFM-Mimir-v1.8)
 at revision `30485dba`: the XL EMA checkpoint at step 3.8M, 1.79B parameters, BF16, Apache-2.0. The recipe serves it
 with [TensorFold](https://github.com/ashhart/TensorFold)'s Zig engine, `tensorfold-native` (release
-[v1.3.7](https://github.com/ashhart/TensorFold/releases/tag/v1.3.7), commit `b3366549`), plus the four patches in
-[`patches/`](patches/README.md), inside NVIDIA's PyTorch container, on one GPU.
+[v1.3.7](https://github.com/ashhart/TensorFold/releases/tag/v1.3.7), commit `b3366549`), plus the five patches in
+[`patches/`](patches/README.md), inside NVIDIA's PyTorch container, on one GPU — paired by default with the
+[`alexanderyw/DFM-Mimir-v1.8-DFlash2`](https://huggingface.co/alexanderyw/DFM-Mimir-v1.8-DFlash2) (`v2`) speculative
+drafter (`352 MiB`, lossless verification).
 
 ```bash
-./start.sh       # build the image, download (~3.6 GB), export NVFP4+FP8, serve on port 8890, smoke test
+./start.sh       # build the image, download Mimir (~3.6 GB) + DFlash2 (~352 MB), export NVFP4+FP8, serve on port 8890
 ./stop.sh
 ```
 
-> **Status: built, verified and benchmarked** on one DGX Spark (2026-11-28 on v1.3.7 + patches `0001`–`0004`). Both the
-> default NVFP4 (FP8 `lm_head` + FP8 KV cache + Tensor-Core decode GEMM) and BF16 builds pass all self-consistency
-> checks (drafted == serial, concurrent == alone, 4,710-token needle, tool calling) and match the transformers BF16
-> reference identically to v1.3.4/v1.3.5 (see [Checking it](#checking-it)). Default NVFP4 decodes at
-> **70.3–72.5 tok/s** on one stream and **255–268 tok/s** across four streams, with cold prefill reaching
-> **6,005 tok/s** at 2k and **4,412 tok/s** (1.83 s) at 8k (see [Performance](#performance)).
+> **Status: built, verified and benchmarked** on one DGX Spark (2026-11-30 on v1.3.7 + patches `0001`–`0005` +
+> `DFM-Mimir-v1.8-DFlash2` v2). Both the default NVFP4 (FP8 `lm_head` + FP8 KV cache + Tensor-Core decode GEMM +
+> DFlash2 drafter) and BF16 builds pass all self-consistency checks (`drafted == serial`, `concurrent == alone`,
+> 4,710-token needle, tool calling) and match the transformers BF16 reference identically (see [Checking it](#checking-it)).
+> Default NVFP4 + DFlash2 v2 decodes at **113.5–126.2 tok/s** on one stream (**331.8 tok/s** on structured Python) and
+> **300.3–316.1 tok/s** across four streams, with cold prefill reaching **6,025 tok/s** at 2k and **4,436 tok/s**
+> (1.82 s) at 8k (see [Performance](#performance)).
 
 ## The model, and why the patches
 
@@ -53,6 +56,10 @@ optimizations:
   decode), FP8 paged KV cache (`--kv-cache fp8`, 198 MiB/page vs 384 MiB) with single-kernel sub-chunked MHA decode
   attention (eliminating 128 merge launches/token), and 64-block parallel BF16 argmax over the 262,144-token vocabulary
   (344 µs → 6.4 µs, bit-exact).
+- **0005**: native CUDA **DFlash2** block-diffusion speculative decoding drafter for `hrm_text` (`--drafter`), with
+  opt-in recurrent layer feature taps (`tapLayer` + post-`final_norm` `tapFinal` matching HF `tie_last_hidden_states`),
+  two-tap `GroupedDynamicCausalConv`, non-causal sliding-window block attention (`block_size = 8`), shared frozen
+  `lm_head` top-16 + pairwise `CandidateSelector` path walk, and startup verify-window pricing (`priceWindows`).
 
 [`patches/README.md`](patches/README.md) gives the details and what is not done.
 
@@ -89,7 +96,7 @@ embedding takes 0.75 GiB, and the FP8 head takes 0.38 GiB (against 0.75 GiB as B
 | Window | 8,192 tokens (`CONTEXT`, at most `WINDOW`): prompt and reply together. A prompt runs whole in one chunk |
 | KV cache | 396 KiB a token in FP8 (`KV_CACHE=fp8`, default: 128 slots × 12 heads × (128 FP8 + 1 f32 scale) × K,V): a full 8K window is ~3.3 GiB in 198 MiB pages (13.15 GiB for 4 streams). `KV_CACHE=bf16` uses 768 KiB/tok (6.4 GiB / 8K window in 384 MiB pages) |
 | Streams | up to 4 at once (`PARALLEL`, at most 128); pages are leased as streams grow |
-| Drafts | context copies from the prompt's own text (no draft head); verified, so replies are the same with `DRAFTS=0` |
+| Drafts | [`alexanderyw/DFM-Mimir-v1.8-DFlash2`](https://huggingface.co/alexanderyw/DFM-Mimir-v1.8-DFlash2) (`v2`, 184.6M BF16, taps `[15, 47, 63, 111, 127]`, `3.54 ms`/block) + context copies; verified, so replies are bit-identical to `DRAFTS=0` (`DRAFTER_ID=""` uses copies only) |
 | Chat | the release's template, thinking off (`--no-thinking`); tool calls parsed from Gemma 4's markers |
 | Sampling | greedy by default (`TEMPERATURE=0`, as the release's evaluations decode); a request's own values win |
 
@@ -146,25 +153,27 @@ the exporter:
 
 ## Performance
 
-Measured on one DGX Spark (GB10, 121 GiB visible) on 2026-11-28 on **TensorFold v1.3.7 + patches 0001–0004** with
+Measured on one DGX Spark (GB10, 121 GiB visible) on 2026-11-30 on **TensorFold v1.3.7 + patches 0001–0005** with
 `python3 tools/bench.py`:
 
 - Settings: the defaults (`--context 8192 --parallel 4 --kv-cache fp8`, `HEAD_FORMAT=fp8`, `TF_HRM_GEMV=1`,
-  context-copy drafts on, CUDA graphs + PDL + prompt tiles on). 256 tokens a reply, thinking off, `ignore_eos`.
+  `DRAFTER_ID=alexanderyw/DFM-Mimir-v1.8-DFlash2` v2, CUDA graphs + PDL + prompt tiles on). 256 tokens a reply,
+  thinking off, `ignore_eos`.
 - Each cell is the median of 3 runs.
 - Decode speed is the server's own `tokens_per_second`, with the first token excluded.
 - Aggregate is the sum over the concurrent streams.
 
-Decode, greedy:
+Decode, greedy (`bench.py`, 256-token replies):
 
-| Prompt | NVFP4 + FP8 head/KV, 1 stream | NVFP4 + FP8 head/KV, 4 streams (aggregate) | BF16, 1 stream | BF16, 4 streams (aggregate) | Accepted tokens a round (NVFP4) |
+| Prompt | NVFP4 + DFlash2 v2, 1 stream | NVFP4 + DFlash2 v2, 4 streams (aggregate) | NVFP4 baseline (no drafter), 1 stream | NVFP4 baseline, 4 streams | Accepted tok/round (1 / 4 streams) |
 | --- | --- | --- | --- | --- | --- |
-| Danish prose | **70.3 tok/s** *(was 55.8)* | **258.9 tok/s** *(was 183.8)* | **25.9 tok/s** *(was 23.3)* | **94.9 tok/s** *(was 87.2)* | 1.01 |
-| English prose | **72.5 tok/s** *(was 55.9)* | **267.8 tok/s** *(was 186.3)* | **31.7 tok/s** *(was 28.6)* | **115.3 tok/s** *(was 105.2)* | 1.04 (1.24 as BF16) |
-| Python code | **70.5 tok/s** *(was 72.5 at 1.30 tok/round)* | **254.9 tok/s** *(was 234.0)* | **26.3 tok/s** *(was 23.6)* | **96.4 tok/s** *(was 88.5)* | 1.02 |
+| Danish prose | **113.5 tok/s** *(+61%)* | **300.3 tok/s** *(+16%)* | 70.3 tok/s | 258.9 tok/s | **2.15 / 1.59** |
+| English prose | **118.0 tok/s** *(+63%)* | **316.1 tok/s** *(+18%)* | 72.5 tok/s | 267.8 tok/s | **2.21 / 1.65** |
+| Python code | **126.2 tok/s** *(+79%)* | **304.3 tok/s** *(+19%)* | 70.5 tok/s | 254.9 tok/s | **2.42 / 1.61** |
 
-*(NVFP4 baseline comparisons in italics are v1.3.7 + patches 0001–0003 with BF16 head/KV; BF16 baseline comparisons are
-v1.3.4.)*
+*(On structured Python generation such as `merge_sorted_lists`, single-stream decode reaches **331.8 tok/s** at
+**6.00 tok/round** with 79/82 drafts accepted — a **4.7×** speedup over baseline. 2-stream aggregate `bench.py`
+throughput is **205.2 / 205.5 / 222.5 tok/s** across Danish / English / code.)*
 
 - **+26% to +30% faster 1-stream decode** (~70 tok/s per round vs ~56 tok/s before; +41% over v1.3.5) and **+41% to
   +44% faster 4-stream prose decode** (259–268 tok/s vs 184–186 tok/s before; +47–51% over v1.3.5): Tensor-Core
@@ -186,10 +195,10 @@ nothing cached:
 
 | Prompt | NVFP4 + FP8 head/KV | BF16 |
 | --- | --- | --- |
-| 1k tokens | **0.18 s, 5,867 tok/s** *(was 0.23 s, 4,608)* | **0.20 s, 5,306 tok/s** *(was 0.29 s, 3,591)* |
-| 2k tokens | **0.34 s, 6,005 tok/s** *(was 0.49 s, 4,264)* | **0.41 s, 5,122 tok/s** *(was 0.60 s, 3,450)* |
-| 4k tokens | **0.77 s, 5,378 tok/s** *(was 1.09 s, 3,791)* | **0.91 s, 4,541 tok/s** *(was 1.32 s, 3,119)* |
-| 8k tokens | **1.83 s, 4,412 tok/s** *(was 2.55 s, 3,157)* | **2.14 s, 3,747 tok/s** *(was 2.98 s, 2,690)* |
+| 1k tokens | **0.17 s, 5,994 tok/s** *(was 0.23 s, 4,608)* | **0.20 s, 5,306 tok/s** *(was 0.29 s, 3,591)* |
+| 2k tokens | **0.34 s, 6,025 tok/s** *(was 0.49 s, 4,264)* | **0.41 s, 5,122 tok/s** *(was 0.60 s, 3,450)* |
+| 4k tokens | **0.76 s, 5,446 tok/s** *(was 1.09 s, 3,791)* | **0.91 s, 4,541 tok/s** *(was 1.32 s, 3,119)* |
+| 8k tokens | **1.82 s, 4,436 tok/s** *(was 2.55 s, 3,157)* | **2.14 s, 3,747 tok/s** *(was 2.98 s, 2,690)* |
 
 - **+27% to +42% faster NVFP4 prefill** and **+39% to +48% faster BF16 prefill** over v1.3.4/v1.3.5: persistent 128×256
   `prompt_lean` + fused `lean_swiglu` (NVFP4), sm_12x 128×128 K32/K64 prompt tiles (BF16, bit-exact), and eliminating
@@ -214,6 +223,9 @@ Everything lives in [`scripts/config.sh`](scripts/config.sh). The environment wi
 | `MAX_TOKENS` | 2048 | |
 | `THINKING` | 0 | the template's `enable_thinking` |
 | `DRAFTS` | 1 | 0 passes `--no-drafts` |
+| `DRAFTER_ID` | `alexanderyw/DFM-Mimir-v1.8-DFlash2` | Hugging Face DFlash2 drafter repo (`""` disables neural drafting, copies only) |
+| `DRAFTER_REVISION` | `bb787e63...` (`v2`) | pinned commit/tag for `DRAFTER_ID` |
+| `DRAFTER_DIR` | unset | optional local DFlash2 checkpoint folder (overrides `DRAFTER_ID`) |
 | `TEMPERATURE`, `TOP_P`, `TOP_K` | 0, 1, 0 | |
 | `EXPORT_DEVICE` | cpu | `cuda` runs the export on the GPU |
 | `TF_GRAPH_CACHE` | 1 | 0 disables dense decode CUDA graphs (runs eager) |

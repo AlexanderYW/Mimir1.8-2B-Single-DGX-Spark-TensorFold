@@ -129,6 +129,31 @@ Near-100%-lossless DGX Spark (GB10) decode & memory stack on `cuda_dense`, `tree
     256`, zero `PO/PM/PL` traffic) and a self-resetting atomic merge (`limit > 256`), eliminating all 128 separate
     `tf_hrm_attn_merge_gate` launches/token.
 
+## 0005-hrm-text-dflash2-drafter.patch
+
+DFlash2 block-diffusion speculative drafter support (`--drafter <dir>`) for `hrm_text` on CUDA:
+
+- **Opt-in target feature taps on `cuda_dense`** (`model.zig`, `pass.zig`, `backend.zig`, `native.zig`):
+  - Recipes declaring `tapLayer` and `Drafter` opt into `takes_drafter = true`, `openDrafter`, and `priceWindows`,
+    exposing `prepare_features`, `features`, and `prefill_features` to `core/lanes/drafted.zig` with zero overhead or
+    extra memory when served without `--drafter`. Existing dense recipes (`dots_mocr`, `native_test`) remain unchanged.
+  - Decode CUDA graph caching includes `feat_buf` in its buffer fingerprint so verified decode rounds stay graphed
+    with DFlash2 taps enabled, and `priceWindows` times verify windows `1..block_size` right after KV pool attachment so
+    TensorFold's depth scheduler uses full block depth.
+- **Exact `HrmTextDecoderLayer` tap capture & DFlash2 CUDA kernels** (`hrm_text.cu`, `cuda_kernels.zig`,
+  `cuda_recipe.zig`):
+  - `tf_hrm_tap_add` captures `bf16(h + r)` for intermediate layers (`tapLayer`) and post-`final_norm` `x.x` on the
+    final layer `127` (`tapFinal`), matching Hugging Face `HrmTextModel(..., output_hidden_states=True)` with
+    `tie_last_hidden_states=True` bit-for-bit.
+  - Adds BF16 block embed (`tf_hrm_df2_embed`), two-tap `GroupedDynamicCausalConv` pre/post kernels
+    (`tf_hrm_df2_conv_prep`, `tf_hrm_df2_conv_finish`), SwiGLU (`tf_hrm_df2_silu_mul`), block-tail take
+    (`tf_hrm_df2_take`), top-16 unary logit extraction (`tf_hrm_df2_topk`), and 16-warp pairwise `CandidateSelector`
+    greedy walk (`tf_hrm_df2_walk`).
+- **`DFlash2DraftModel` loader and batched runtime** (`families/hrm_text/cuda_dflash2.zig`):
+  - Loads `config.json` + `model.safetensors` into BF16 `cuda.qmmf.Weight` lanes, shares Mimir's frozen target
+    `embed_tokens` and `lm_head` (FP8/BF16/NVFP4), runs `cuda.block_attention` (`is_causal = false`) and
+    `cuda.qk_rows`, and implements `lanes.drafter.Drafter` (`fixed_block = true`, batched up to 8 streams).
+
 ## Not done
 
 - No launch records in `zig/src/core/contract/` for the new kernels, so the contract runner (`tf-cuda-test`) does not

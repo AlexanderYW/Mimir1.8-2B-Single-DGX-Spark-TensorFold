@@ -243,5 +243,49 @@ print("%s, %d projections %s, head %s, window %d, %.2f GiB; spot-check relative 
       window, os.path.getsize(os.path.join(d, "model.safetensors")) / 2**30, e.get("spot_check_max_relative_error", 0)))'
 info=$(python3 -I -c "$CHECK_OUT_PY" "$out" "$FORMAT" "$HEAD_FORMAT" "$WINDOW" 2>&1) || die "the export at $out is not ready: $info (scripts/prepare.sh --reexport)"
 log "Export OK: $info"
+
+if [[ "$DRAFTS" == 1 && -z "$DRAFTER_DIR" && -n "$DRAFTER_ID" ]]; then
+  ddir=$(drafter_cache_dir)
+  dpin=$DRAFTER_REVISION
+  dsnap="$ddir/snapshots/${dpin:-x}"
+  if [[ -n "$dpin" && -f "$dsnap/model.safetensors" && -f "$dsnap/config.json" ]]; then
+    log "Drafter $DRAFTER_ID @ ${dpin:0:8} already in $HF_CACHE/hub"
+  else
+    log "Downloading DFlash2 drafter $DRAFTER_ID${dpin:+ @ ${dpin:0:8}} into $HF_CACHE/hub (~352 MiB)"
+    download "$DRAFTER_ID" "$dpin" || die "$DRAFTER_ID: the drafter download failed"
+    [[ -z "$dpin" || -f "$ddir/refs/main" ]] || { mkdir -p "$ddir/refs"; printf %s "$dpin" > "$ddir/refs/main"; }
+  fi
+  drev=$(drafter_snapshot_rev)
+  dsnap="$ddir/snapshots/$drev"
+  [[ -n "$drev" && -f "$dsnap/config.json" ]] || die "$DRAFTER_ID: no drafter snapshot after the download"
+  log "Verifying the DFlash2 drafter"
+  CHECK_DRAFTER_PY='
+import hashlib, json, os, sys
+d = sys.argv[1]
+cfg = json.load(open(os.path.join(d, "config.json")))
+if cfg.get("architectures") != ["DFlash2DraftModel"]:
+    sys.exit("architectures is %r, not [DFlash2DraftModel]" % (cfg.get("architectures"),))
+for f in ("config.json", "model.safetensors"):
+    if not os.path.isfile(os.path.join(d, f)):
+        sys.exit("missing " + f)
+want = None
+ver = os.path.join(d, "model-verification.json")
+if os.path.isfile(ver):
+    want = json.load(open(ver)).get("sha256", {}).get("model.safetensors")
+if want:
+    h = hashlib.sha256()
+    with open(os.path.join(d, "model.safetensors"), "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 24), b""):
+            h.update(chunk)
+    if h.hexdigest() != want:
+        sys.exit("drafter model.safetensors sha256 %s, manifest names %s" % (h.hexdigest(), want))
+df = cfg.get("dflash_config", {})
+print("DFlash2DraftModel, %d layers, block %d, taps %s%s" % (
+      cfg["num_hidden_layers"], df.get("block_size"), df.get("target_layer_ids"),
+      ", sha256 matches the release" if want else ""))'
+  dinfo=$(python3 -I -c "$CHECK_DRAFTER_PY" "$dsnap" 2>&1) || die "the drafter at $dsnap is not ready: $dinfo"
+  log "Drafter OK: $dinfo"
+fi
+
 prepared_state > "$PREPARED_MARKER"
 log "Done. Start the server with ./start.sh (port $PORT)."

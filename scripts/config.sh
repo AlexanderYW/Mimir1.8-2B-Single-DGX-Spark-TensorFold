@@ -74,9 +74,16 @@ KV_CACHE="${KV_CACHE:-fp8}"               # fp8 | bf16: paged KV cache precision
 MAX_TOKENS="${MAX_TOKENS:-2048}"
 # The release's chat template renders thinking off; the recipe passes --no-thinking so it stays off.
 THINKING="${THINKING:-0}"
-# Context copies from the prompt's own text (the dense engine has no draft head); drafts are verified, so replies match
-# DRAFTS=0 token for token.
+# Context copies from the prompt's own text, plus the trained DFlash2 drafter (alexanderyw/DFM-Mimir-v1.8-DFlash2, v2
+# deep taps [15, 47, 63, 111, 127], 184.6M BF16, 352 MiB). Every draft is verified, so replies match DRAFTS=0 token for
+# token. Set DRAFTER_ID="" to use context-copy drafts only, or DRAFTER_DIR=/path to load a local drafter folder.
 DRAFTS="${DRAFTS:-1}"
+DRAFTER_ID="${DRAFTER_ID-alexanderyw/DFM-Mimir-v1.8-DFlash2}"
+_dpin=1; [[ "$DRAFTER_ID" == alexanderyw/DFM-Mimir-v1.8-DFlash2 ]] || _dpin=0
+(( ! _dpin )) || : "${DRAFTER_REVISION:=bb787e63307f83177016a6e7d05b1bf31d6403b6}"
+DRAFTER_REVISION="${DRAFTER_REVISION:-}"
+unset _dpin
+DRAFTER_DIR="${DRAFTER_DIR:-}"            # optional local DFlash2 checkpoint dir (overrides DRAFTER_ID)
 # Sampling defaults (a request's own values win): greedy, as the release's evaluations and smoke checks decode.
 TEMPERATURE="${TEMPERATURE:-0}"
 TOP_P="${TOP_P:-1}"
@@ -134,6 +141,18 @@ snapshot_rev() {
   else cat "$(model_cache_dir)/refs/main" 2>/dev/null; fi
 }
 snapshot_dir() { echo "$(model_cache_dir)/snapshots/$(snapshot_rev)"; }
+drafter_cache_dir() { echo "$HF_CACHE/hub/models--${DRAFTER_ID//\//--}"; }
+drafter_snapshot_rev() {
+  if [[ -n "$DRAFTER_REVISION" ]]; then echo "$DRAFTER_REVISION"
+  else cat "$(drafter_cache_dir)/refs/main" 2>/dev/null; fi
+}
+drafter_snapshot_dir() { echo "$(drafter_cache_dir)/snapshots/$(drafter_snapshot_rev)"; }
+resolved_drafter_dir() {
+  if [[ "$DRAFTS" != 1 ]]; then return 0
+  elif [[ -n "$DRAFTER_DIR" ]]; then echo "$DRAFTER_DIR"
+  elif [[ -n "$DRAFTER_ID" ]]; then drafter_snapshot_dir
+  fi
+}
 # The export's folder: what it was made from and how, so a changed setting or exporter makes a new one.
 export_tag() {
   ( cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 1
@@ -150,7 +169,8 @@ export_in_container() { echo "/models/$(basename "$(export_dir)")"; }
 
 PREPARED_MARKER="$STATE_DIR/prepared"
 prepared_state() {
-  local label
+  local label dr=""
   label=$(docker image inspect -f '{{.Id}}' "$IMAGE" 2>/dev/null || echo missing)
-  echo "model=$MODEL_ID@$(snapshot_rev) export=$(basename "$(export_dir)") image=$label patches=$(image_hash)"
+  [[ "$DRAFTS" == 1 && -z "$DRAFTER_DIR" && -n "$DRAFTER_ID" ]] && dr=" drafter=$DRAFTER_ID@$(drafter_snapshot_rev)"
+  echo "model=$MODEL_ID@$(snapshot_rev) export=$(basename "$(export_dir)") image=$label patches=$(image_hash)$dr"
 }
