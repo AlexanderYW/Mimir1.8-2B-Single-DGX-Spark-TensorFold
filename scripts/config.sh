@@ -40,18 +40,18 @@ WINDOW="${WINDOW:-8192}"
 EXPORT_DEVICE="${EXPORT_DEVICE:-cpu}"     # cpu | cuda: where the export's arithmetic runs (cpu leaves the GPU alone)
 QUANT_LABEL="$( [[ "$FORMAT" == nvfp4 ]] && echo "NVFP4 stacks (ModelOpt layout, RTN, W4A16), BF16 embedding and ${HEAD_FORMAT^^} head" || echo "BF16 as released")"
 
-# The engine: TensorFold's Zig engine (tensorfold-native), built from TF_REPO at TF_REF (the v1.3.7 release) with patches/*.patch
+# The engine: TensorFold's Zig engine (tensorfold-native), built from TF_REPO at TF_REF (the v1.3.8 release) with patches/*.patch
 # applied in order (git apply in the checkout's root), with Zig ZIG_VERSION. Text only.
 TF_REPO="${TF_REPO:-https://github.com/ashhart/TensorFold.git}"
-TF_REF="${TF_REF:-b336654937bfbee9035af9459f77c8d6fc8aebf1}"   # v1.3.7
+TF_REF="${TF_REF:-fb00ac31e4823c7370006a51f60b2727c997a205}"   # v1.3.8
 ZIG_VERSION="${ZIG_VERSION:-0.17.0}"
 ZIG_SHA256="${ZIG_SHA256:-9e8d11661d4ae3bd57702a3832781e23ad151dde5798e16a5ccd503f65234ff8}"
 BASE_IMAGE="${BASE_IMAGE:-nvcr.io/nvidia/pytorch:26.07-py3}"
 # libtfgrammar.so comes prebuilt from TensorFold's own release archive, checked against its SHA-256 (xgrammar's Apache-2.0
 # notices ship with it). The dense engine serves no structured output yet, so it is only there for the server's tool parser.
-TF_RELEASE_VERSION=1.3.7
-TF_RELEASE_AARCH64_SHA256=9487e83d63cc5c12cf86994dffa72960ecdb2b3060516ac4926603a141f39ce3
-TF_TAG="v1.3.7-${TF_REF:0:7}"
+TF_RELEASE_VERSION=1.3.8
+TF_RELEASE_AARCH64_SHA256=908d5444d2ab025c20723cade2d9efc9bdc0ce655909966a4ac2ad2be8cb0f9e
+TF_TAG="v1.3.8-${TF_REF:0:7}"
 IMAGE="${IMAGE:-tensorfold-mimir18:${TF_TAG}}"
 image_hash() {
   ( cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 1
@@ -90,7 +90,7 @@ TOP_P="${TOP_P:-1}"
 TOP_K="${TOP_K:-0}"
 export TENSORFOLD_MEMORY_RESERVE_GIB="${TENSORFOLD_MEMORY_RESERVE_GIB:-8}"
 export TENSORFOLD_NO_UPDATE_CHECK="${TENSORFOLD_NO_UPDATE_CHECK:-1}"
-# Spark (GB10, 48 SMs) performance switches (patches 0003-0004 + TensorFold v1.3.7):
+# Spark (GB10, 48 SMs) performance switches (patches 0003-0004 + TensorFold v1.3.8):
 #   TF_HRM_GEMV=1: Tensor-Core m16n8k16 W4A16 decode GEMM (intra-CTA split-K, zero clusters) + fused gate_up SwiGLU
 #   TF_DENSE_PDL=1: Blackwell programmatic dependent launch on decode lanes (bit-exact)
 #   TF_DENSE_PROMPT_FP4=1: persistent 128x256 scale-folded NVFP4 prompt GEMM + fused gate/up SwiGLU when filling > half SMs (0 keeps exact qmmf lane)

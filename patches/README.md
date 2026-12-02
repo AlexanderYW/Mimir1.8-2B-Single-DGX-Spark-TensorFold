@@ -1,13 +1,13 @@
 # Patches
 
-Applied in order with `git apply` on TensorFold [v1.3.7](https://github.com/ashhart/TensorFold/releases/tag/v1.3.7)
-(`b3366549`) when `scripts/prepare.sh` builds the image. All four apply cleanly to a fresh v1.3.7 checkout
+Applied in order with `git apply` on TensorFold [v1.3.8](https://github.com/ashhart/TensorFold/releases/tag/v1.3.8)
+(`fb00ac31`) when `scripts/prepare.sh` builds the image. All five apply cleanly to a fresh v1.3.8 checkout
 (`git apply --check`), and every touched Zig file passes `zig ast-check` and `zig fmt --check` with Zig 0.17.0. The
 patched tree builds (`fatbins native`, `-Dnative-fp-decode=true`, `-Doptimize=fast`), its host tests pass
 (`test-cuda-dense-host`, `test-hrm-text-cuda-host`, `test-dots-mocr-cuda-host`, `check-native-cuda-host`), and both
 BF16 and NVFP4 served forwards are verified against transformers (see the main README's "Checking it").
 
-Stock v1.3.7 has no `hrm_text` family, so `tensorfold-native serve` refuses Mimir v1.8 with "the native CUDA engine has
+Stock v1.3.8 has no `hrm_text` family, so `tensorfold-native serve` refuses Mimir v1.8 with "the native CUDA engine has
 no backend for hrm_text checkpoints yet". HRM-Text is close to a dense decoder, which TensorFold's shared CUDA dense
 engine (`zig/src/cuda_dense`, the one dots.mocr runs on) already serves: paged KV, lanes, draws, context-copy drafts and
 the OpenAI server. The first two patches add what it lacks and the family on top; the third adds DGX Spark (GB10)
@@ -39,7 +39,7 @@ since every new field has a default that keeps the old behaviour.
 
 `zig/src/families/hrm_text/` (config, weights, kernels, recipe, a fixture of the release's `config.json`, and torch's
 float32 `inv_freq`), `zig/kernels/cuda/hrm_text.cu`, and its wiring into the build and the CUDA registry (rebased onto
-v1.3.7 alongside `lfm3`).
+v1.3.8 alongside `hy4_flash_fp8` and `lfm3`).
 
 The forward is transformers 5.24's `HrmTextModel`, mapped onto the dense engine's layer loop:
 

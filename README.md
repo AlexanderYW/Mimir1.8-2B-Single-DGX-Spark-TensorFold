@@ -4,7 +4,7 @@ Serve **DFM-Mimir v1.8** from Danish Foundation Models on a single NVIDIA DGX Sp
 API. The checkpoint is [`danish-foundation-models/DFM-Mimir-v1.8`](https://huggingface.co/danish-foundation-models/DFM-Mimir-v1.8)
 at revision `30485dba`: the XL EMA checkpoint at step 3.8M, 1.79B parameters, BF16, Apache-2.0. The recipe serves it
 with [TensorFold](https://github.com/ashhart/TensorFold)'s Zig engine, `tensorfold-native` (release
-[v1.3.7](https://github.com/ashhart/TensorFold/releases/tag/v1.3.7), commit `b3366549`), plus the five patches in
+[v1.3.8](https://github.com/ashhart/TensorFold/releases/tag/v1.3.8), commit `fb00ac31`), plus the five patches in
 [`patches/`](patches/README.md), inside NVIDIA's PyTorch container, on one GPU — paired by default with the
 [`alexanderyw/DFM-Mimir-v1.8-DFlash2`](https://huggingface.co/alexanderyw/DFM-Mimir-v1.8-DFlash2) (`v2`) speculative
 drafter (`352 MiB`, lossless verification).
@@ -14,13 +14,13 @@ drafter (`352 MiB`, lossless verification).
 ./stop.sh
 ```
 
-> **Status: built, verified and benchmarked** on one DGX Spark (2026-11-30 on v1.3.7 + patches `0001`–`0005` +
+> **Status: built, verified and benchmarked** on one DGX Spark (2026-12-02 on v1.3.8 + patches `0001`–`0005` +
 > `DFM-Mimir-v1.8-DFlash2` v2). Both the default NVFP4 (FP8 `lm_head` + FP8 KV cache + Tensor-Core decode GEMM +
 > DFlash2 drafter) and BF16 builds pass all self-consistency checks (`drafted == serial`, `concurrent == alone`,
 > 4,710-token needle, tool calling) and match the transformers BF16 reference identically (see [Checking it](#checking-it)).
-> Default NVFP4 + DFlash2 v2 decodes at **113.5–126.2 tok/s** on one stream (**331.8 tok/s** on structured Python) and
-> **300.3–316.1 tok/s** across four streams, with cold prefill reaching **6,025 tok/s** at 2k and **4,436 tok/s**
-> (1.82 s) at 8k (see [Performance](#performance)).
+> Default NVFP4 + DFlash2 v2 decodes at **118.6–132.4 tok/s** on one stream and
+> **312.5–328.2 tok/s** across four streams (+3% to +7.5% over v1.3.7), with cold prefill reaching **6,063 tok/s** at
+> 1k, **6,041 tok/s** at 2k, and **4,374 tok/s** (1.84 s) at 8k (see [Performance](#performance)).
 
 ## The model, and why the patches
 
@@ -96,7 +96,7 @@ embedding takes 0.75 GiB, and the FP8 head takes 0.38 GiB (against 0.75 GiB as B
 | Window | 8,192 tokens (`CONTEXT`, at most `WINDOW`): prompt and reply together. A prompt runs whole in one chunk |
 | KV cache | 396 KiB a token in FP8 (`KV_CACHE=fp8`, default: 128 slots × 12 heads × (128 FP8 + 1 f32 scale) × K,V): a full 8K window is ~3.3 GiB in 198 MiB pages (13.15 GiB for 4 streams). `KV_CACHE=bf16` uses 768 KiB/tok (6.4 GiB / 8K window in 384 MiB pages) |
 | Streams | up to 4 at once (`PARALLEL`, at most 128); pages are leased as streams grow |
-| Drafts | [`alexanderyw/DFM-Mimir-v1.8-DFlash2`](https://huggingface.co/alexanderyw/DFM-Mimir-v1.8-DFlash2) (`v2`, 184.6M BF16, taps `[15, 47, 63, 111, 127]`, `3.54 ms`/block) + context copies; verified, so replies are bit-identical to `DRAFTS=0` (`DRAFTER_ID=""` uses copies only) |
+| Drafts | [`alexanderyw/DFM-Mimir-v1.8-DFlash2`](https://huggingface.co/alexanderyw/DFM-Mimir-v1.8-DFlash2) (`v2`, 184.6M BF16, taps `[15, 47, 63, 111, 127]`, `3.44 ms`/block) + context copies; verified, so replies are bit-identical to `DRAFTS=0` (`DRAFTER_ID=""` uses copies only) |
 | Chat | the release's template, thinking off (`--no-thinking`); tool calls parsed from Gemma 4's markers |
 | Sampling | greedy by default (`TEMPERATURE=0`, as the release's evaluations decode); a request's own values win |
 
@@ -105,16 +105,16 @@ masks yet. Also not served: prompt caching across turns, which PrefixLM rules ou
 
 ## Checking it
 
-These checks were run on 2026-11-28 on TensorFold v1.3.7 with patches `0001`–`0004` (both the default NVFP4 + FP8
-head + FP8 KV export and the BF16 export), with the results given under each step. Rerun them after changing a patch or
-the exporter:
+These checks were run on 2026-12-02 on TensorFold v1.3.8 with patches `0001`–`0005` (both the default NVFP4 + FP8
+head + FP8 KV + DFlash2 v2 export and the BF16 export), with the results given under each step. Rerun them after changing
+a patch or the exporter:
 
 1. **Build and the host tests.** `scripts/prepare.sh --image-only` builds the patched engine with
    `-Dnative-fp-decode=true`. For the patches' unit tests (no GPU), run
    `zig build test-cuda-dense-host test-hrm-text-cuda-host test-dots-mocr-cuda-host` and
    `zig build check-native-cuda-host` in a patched checkout.
-   Result: all host tests pass, every touched Zig file passes `zig ast-check` and `zig fmt --check`, and the engine
-   builds with its kernels.
+   Result: all host tests pass (74/74), every touched Zig file passes `zig ast-check` and `zig fmt --check`, and the
+   engine builds with its kernels.
 2. **The forward against transformers**, on the BF16 export, where the replies should match token for token, ties
    aside:
    ```bash
@@ -125,17 +125,17 @@ the exporter:
    FORMAT=bf16 KV_CACHE=bf16 ./start.sh
    python3 tools/check.py --reference work/reference.json
    ```
-   Result (v1.3.7 + `0001`–`0004`): 3 of 5 replies are identical (`fakta`, `regning`, `lang`), and the other two
+   Result (v1.3.8 + `0001`–`0005`): 3 of 5 replies are identical (`fakta`, `regning`, `lang`), and the other two
    (`dansk` at char 362 / token 103, `english` at char 66 / token 11) leave the reference at the exact same BF16 greedy
-   ties as v1.3.4 (15.875 vs 15.875; 15.250 vs 15.250), confirming bit-exactness of the fused BF16 + graph + PDL +
+   ties as v1.3.4/v1.3.7 (15.875 vs 15.875; 15.250 vs 15.250), confirming bit-exactness of the fused BF16 + graph + PDL +
    parallel argmax path.
-3. **NVFP4 (default FP8 head + FP8 KV + TC decode GEMM)**: `./start.sh restart`, then
+3. **NVFP4 (default FP8 head + FP8 KV + TC decode GEMM + DFlash2 v2)**: `./start.sh restart`, then
    `python3 tools/check.py --reference work/reference.json` again. NVFP4 replies are reported against the BF16
    reference rather than judged.
-   Result (v1.3.7 + `0001`–`0004`): all self-consistency checks pass (`drafted == serial`, `concurrent == alone`,
+   Result (v1.3.8 + `0001`–`0005`): all self-consistency checks pass (`drafted == serial`, `concurrent == alone`,
    4,710-token needle `'BLÅBÆR-47'`, tool call). Against the BF16 reference, the exact same 3 of 5 replies agree in
    full, `english` leaves at character 66, and `dansk` leaves at character 65 (`"**kædning** (chaining)"` vs
-   `"\"chaining\" (kædning)"`), identical to v1.3.4/v1.3.5. Per-tensor FP8 E4M3 `lm_head` and per-head-row FP8 E4M3 KV
+   `"\"chaining\" (kædning)"`), identical to v1.3.4–v1.3.7. Per-tensor FP8 E4M3 `lm_head` and per-head-row FP8 E4M3 KV
    cache each measured 100.0% top-1 agreement (KL < 0.001) on real decode states against BF16. On short prompts
    (< 64 rows), NVFP4 stays on the exact `qmmf` lane; on longer prompts filling > half the SMs,
    `TF_DENSE_PROMPT_FP4=1` uses TensorFold's persistent scale-folded `prompt_lean` / `lean_swiglu` tiles
@@ -153,7 +153,7 @@ the exporter:
 
 ## Performance
 
-Measured on one DGX Spark (GB10, 121 GiB visible) on 2026-11-30 on **TensorFold v1.3.7 + patches 0001–0005** with
+Measured on one DGX Spark (GB10, 121 GiB visible) on 2026-12-02 on **TensorFold v1.3.8 + patches 0001–0005** with
 `python3 tools/bench.py`:
 
 - Settings: the defaults (`--context 8192 --parallel 4 --kv-cache fp8`, `HEAD_FORMAT=fp8`, `TF_HRM_GEMV=1`,
@@ -167,16 +167,15 @@ Decode, greedy (`bench.py`, 256-token replies):
 
 | Prompt | NVFP4 + DFlash2 v2, 1 stream | NVFP4 + DFlash2 v2, 4 streams (aggregate) | NVFP4 baseline (no drafter), 1 stream | NVFP4 baseline, 4 streams | Accepted tok/round (1 / 4 streams) |
 | --- | --- | --- | --- | --- | --- |
-| Danish prose | **113.5 tok/s** *(+61%)* | **300.3 tok/s** *(+16%)* | 70.3 tok/s | 258.9 tok/s | **2.15 / 1.59** |
-| English prose | **118.0 tok/s** *(+63%)* | **316.1 tok/s** *(+18%)* | 72.5 tok/s | 267.8 tok/s | **2.21 / 1.65** |
-| Python code | **126.2 tok/s** *(+79%)* | **304.3 tok/s** *(+19%)* | 70.5 tok/s | 254.9 tok/s | **2.42 / 1.61** |
+| Danish prose | **118.6 tok/s** *(+64%)* | **312.5 tok/s** *(+18%)* | 72.2 tok/s | 264.0 tok/s | **2.15 / 1.59** |
+| English prose | **121.6 tok/s** *(+67%)* | **328.2 tok/s** *(+20%)* | 72.9 tok/s | 273.7 tok/s | **2.21 / 1.65** |
+| Python code | **132.4 tok/s** *(+80%)* | **315.6 tok/s** *(+21%)* | 73.4 tok/s | 261.6 tok/s | **2.42 / 1.61** |
 
-*(On structured Python generation such as `merge_sorted_lists`, single-stream decode reaches **331.8 tok/s** at
-**6.00 tok/round** with 79/82 drafts accepted — a **4.7×** speedup over baseline. 2-stream aggregate `bench.py`
-throughput is **205.2 / 205.5 / 222.5 tok/s** across Danish / English / code.)*
+*(2-stream aggregate `bench.py` throughput is **213.5 / 220.9 / 230.0 tok/s** across Danish / English / code; BF16
+decodes at **26.8 / 32.6 / 26.9 tok/s** on 1 stream and **98.0 / 119.2 / 98.7 tok/s** across 4 streams.)*
 
-- **+26% to +30% faster 1-stream decode** (~70 tok/s per round vs ~56 tok/s before; +41% over v1.3.5) and **+41% to
-  +44% faster 4-stream prose decode** (259–268 tok/s vs 184–186 tok/s before; +47–51% over v1.3.5): Tensor-Core
+- **+29% to +31% faster 1-stream baseline decode** (~72–73 tok/s per round vs ~56 tok/s before; +45% over v1.3.5) and
+  **+43% to +47% faster 4-stream prose decode** (264–274 tok/s vs 184–186 tok/s before; +50–55% over v1.3.5): Tensor-Core
   (`mma.m16n8k16`) W4A16 intra-CTA split-K decode GEMMs + fused `gate_up` SwiGLU eliminate multi-CTA `qmmf` cluster
   overhead and 128 SwiGLU launches/token; per-tensor FP8 `lm_head` halves head DRAM traffic (805 → 403 MB, cutting head
   time from 3.22 ms to ~1.6 ms); parallel 64-block BF16 argmax cuts vocab sampling from 344 µs to 6.4 µs; and
@@ -193,17 +192,17 @@ throughput is **205.2 / 205.5 / 222.5 tok/s** across Danish / English / code.)*
 Prefill, cold (fresh random Danish and English text every run). PrefixLM runs a prompt whole, in one chunk, with
 nothing cached:
 
-| Prompt | NVFP4 + FP8 head/KV | BF16 |
+| Prompt | NVFP4 + FP8 head/KV (DFlash2 v2) | BF16 |
 | --- | --- | --- |
-| 1k tokens | **0.17 s, 5,994 tok/s** *(was 0.23 s, 4,608)* | **0.20 s, 5,306 tok/s** *(was 0.29 s, 3,591)* |
-| 2k tokens | **0.34 s, 6,025 tok/s** *(was 0.49 s, 4,264)* | **0.41 s, 5,122 tok/s** *(was 0.60 s, 3,450)* |
-| 4k tokens | **0.76 s, 5,446 tok/s** *(was 1.09 s, 3,791)* | **0.91 s, 4,541 tok/s** *(was 1.32 s, 3,119)* |
-| 8k tokens | **1.82 s, 4,436 tok/s** *(was 2.55 s, 3,157)* | **2.14 s, 3,747 tok/s** *(was 2.98 s, 2,690)* |
+| 1k tokens | **0.17 s, 6,063 tok/s** *(was 0.23 s, 4,608)* | **0.22 s, 4,659 tok/s** *(was 0.29 s, 3,591)* |
+| 2k tokens | **0.34 s, 6,041 tok/s** *(was 0.49 s, 4,264)* | **0.46 s, 4,542 tok/s** *(was 0.60 s, 3,450)* |
+| 4k tokens | **0.76 s, 5,392 tok/s** *(was 1.09 s, 3,791)* | **1.05 s, 3,966 tok/s** *(was 1.32 s, 3,119)* |
+| 8k tokens | **1.84 s, 4,374 tok/s** *(was 2.55 s, 3,157)* | **2.41 s, 3,339 tok/s** *(was 2.98 s, 2,690)* |
 
 - **+27% to +42% faster NVFP4 prefill** and **+39% to +48% faster BF16 prefill** over v1.3.4/v1.3.5: persistent 128×256
   `prompt_lean` + fused `lean_swiglu` (NVFP4), sm_12x 128×128 K32/K64 prompt tiles (BF16, bit-exact), and eliminating
   the intermediate `kv` and `gate` copies (~19 GB less DRAM traffic on an 8k prompt) cut an 8k NVFP4 prompt from 2.55 s
-  down to **1.83 s**. PrefixLM prompt attention stays full BF16 precision even when `--kv-cache fp8` is active.
+  down to **1.84 s**. PrefixLM prompt attention stays full BF16 precision even when `--kv-cache fp8` is active.
 - Time to first token on the short decode prompts stays at **0.02 to 0.03 s** for one stream and **0.05 to 0.07 s** for
   four (SM-fill gating keeps short prompts on the exact split-K `qmmf` lane). The server loads in 1.3 to 2 s.
 
@@ -241,7 +240,7 @@ Extra `tensorfold-native serve` arguments go after the defaults and win: `./star
 
 ## Disk
 
-The image (`tensorfold-mimir18:v1.3.7-b336654`) adds about 1 GB to NVIDIA's `pytorch:26.07-py3` base, which the other
+The image (`tensorfold-mimir18:v1.3.8-fb00ac3`) adds about 1 GB to NVIDIA's `pytorch:26.07-py3` base, which the other
 TensorFold recipes on this Spark already pulled. The release takes 3.6 GB under `HF_CACHE`. The default NVFP4 + FP8-head
 export takes 1.7 GB (2.1 GB with `HEAD_FORMAT=bf16`, 3.4 GB for `FORMAT=bf16`).
 

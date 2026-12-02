@@ -1,8 +1,8 @@
 diff --git a/zig/build/cuda_kernels.zig b/zig/build/cuda_kernels.zig
-index c586448..0c27f88 100644
+index 8e301d1..8ac8f17 100644
 --- a/zig/build/cuda_kernels.zig
 +++ b/zig/build/cuda_kernels.zig
-@@ -126,7 +126,7 @@ pub const kernels = [_]Kernel{
+@@ -127,7 +127,7 @@ pub const kernels = [_]Kernel{
      .{ .name = "lfm2", .flags = glue }, // ours: LFM2's short convolution, QK norm and rotary, gates and label rows
      .{ .name = "lfm2_moe", .flags = glue }, // ours: LFM2.5-24B-A2B's router, Liquid's 3-tap conv and commit (liquid_conv.cuh)
      .{ .name = "dots_mocr", .flags = glue }, // ours: dots.mocr's text q|k|v RoPE, vision 2-D rotary and patch bias
